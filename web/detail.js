@@ -524,8 +524,15 @@ export function buildDetailedBuildings(THREE, buildings, opts = {}) {
 
   // ------------------------------------------------------------------ clădiri
 
+  // Optional `opts.skip(b, i)` predicate: buildings it returns true for emit no
+  // geometry at all, but keep their slot in the list so aBuilding indices,
+  // pick() and per-building ranges stay aligned with the full `buildings` array.
+  // Used by app.js so facades.js can own blocks-of-flats without double walls.
+  const skipFn = typeof opts.skip === 'function' ? opts.skip : null;
+
   for (let i = 0; i < list.length; i++) {
     const b = list[i];
+    if (skipFn && b && skipFn(b, i)) continue;
     if (!b || !Array.isArray(b.ring) || b.ring.length < 3) continue;
     const ring = b.ring;
     const holes = Array.isArray(b.holes)

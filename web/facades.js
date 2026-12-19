@@ -261,18 +261,6 @@ export function buildBlockFacades(THREE, buildings, opts = {}) {
     triDown(bk, A, C, D, col, bi);
   }
 
-  // Cutie ax-aliniată [x0,x1]×[y0,y1]×[z0,z1], toate fețele (obiecte libere).
-  function axisBox(bk, x0, y0, z0, x1, y1, z1, col, bi) {
-    quad(bk, [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0, 0, 1], col, bi);
-    quad(bk, [x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [0, 0, -1], col, bi);
-    quad(bk, [x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [-1, 0, 0], col, bi);
-    quad(bk, [x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [1, 0, 0], col, bi);
-    triUp(bk, [x0, y1, z1], [x1, y1, z1], [x1, y1, z0], col, bi);
-    triUp(bk, [x0, y1, z1], [x1, y1, z0], [x0, y1, z0], col, bi);
-    triDown(bk, [x0, y0, z0], [x1, y0, z0], [x1, y0, z1], col, bi);
-    triDown(bk, [x0, y0, z0], [x1, y0, z1], [x0, y0, z1], col, bi);
-  }
-
   function bucketGeometry(bk, name, extra) {
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(bk.pos), 3));
@@ -511,12 +499,11 @@ export function buildBlockFacades(THREE, buildings, opts = {}) {
       _c.set('#98a1a8');
       orientedBox(bDet, wx + nx * 0.55, wz + nz * 0.55, dx, dz, nx, nz,
         1.2, 0.62, y0 + 2.55, y0 + 2.68, _c, bi);
-      // treptă joasă la baza ușii
+      // treptă joasă la baza ușii (cutie orientată pe perete: normale corecte)
       _c2.copy(wallCol).multiplyScalar(0.7);
       const sx = wx + nx * 0.35, sz = wz + nz * 0.35;
-      const ex = Math.abs(dx) * 1.1 + Math.abs(nx) * 0.35;
-      const ez = Math.abs(dz) * 1.1 + Math.abs(nz) * 0.35;
-      axisBox(bDet, sx - ex, y0, sz - ez, sx + ex, y0 + 0.12, sz + ez, _c2, bi);
+      orientedBox(bDet, sx, sz, dx, dz, nx, nz,
+        1.1, 0.35, y0, y0 + 0.12, _c2, bi, true);
     }
 
     // ---- acoperiș plat: tabolă (cu goluri) + parapet + cubic lift
@@ -633,9 +620,9 @@ export function buildBlockFacades(THREE, buildings, opts = {}) {
           const px = e.x0 + e.dx * cx + e.nx * 0.17;
           const pz = e.z0 + e.dz * cx + e.nz * 0.17;
           _c.set('#c6cbcf').multiplyScalar(0.92 + 0.12 * h2(sd, k + f * 97));
-          const hx = 0.36 * Math.abs(e.dx) + 0.15 * Math.abs(e.nz);
-          const hz = 0.36 * Math.abs(e.dz) + 0.15 * Math.abs(e.dx);
-          axisBox(bDet, px - hx, yBot, pz - hz, px + hx, yTop, pz + hz, _c, i);
+          // cutie orientată pe perete (hw pe direcția peretelui, hd pe normală)
+          orientedBox(bDet, px, pz, e.dx, e.dz, e.nx, e.nz,
+            0.36, 0.15, yBot, yTop, _c, i, true);
           // grila mai închisă pe față
           _c2.set('#8f979c');
           const fx = px + e.nx * 0.155, fz = pz + e.nz * 0.155;
@@ -687,8 +674,14 @@ export function buildBlockFacades(THREE, buildings, opts = {}) {
   });
   wallMat.onBeforeCompile = (shader) => {
     shader.uniforms.uNight = { value: night ? 1 : 0 };
+    // Reflection tint is authored in sRGB but mixed into linear-space glass
+    // colours below; uReflect is a plain Vector3 uniform, so convert JS-side
+    // (the GLSL literals use pow(c, vec3(2.2)) for the same reason).
+    const s2l = (v) => Math.pow(v, 2.2);
     shader.uniforms.uReflect = {
-      value: new THREE.Vector3(...(night ? [0.1, 0.13, 0.22] : [0.78, 0.87, 0.96])),
+      value: new THREE.Vector3(...(night
+        ? [0.1, 0.13, 0.22].map(s2l)
+        : [0.78, 0.87, 0.96].map(s2l))),
     };
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `#include <common>
@@ -817,13 +810,16 @@ export function buildBlockFacades(THREE, buildings, opts = {}) {
           float ringAO = step(m, 1.3) * (1.0 - inWin);
           fcol *= 1.0 - 0.15 * ringAO;
           float ledge = step(abs(du), wWin * 0.5 + 0.09) * step(fv, sill) * step(sill - 0.08, fv) * exist;
-          fcol = mix(fcol, vec3(0.74, 0.73, 0.69), ledge * 0.75);
+          // sRGB-authored literals -> linear (see uReflect note above)
+          fcol = mix(fcol, pow(vec3(0.74, 0.73, 0.69), vec3(2.2)), ledge * 0.75);
           // rama: albă murdarie / maro / gri, mai subțire și mai discretă
-          vec3 fc = rF < 0.5 ? vec3(0.76, 0.75, 0.72)
-                  : (rF < 0.78 ? vec3(0.33, 0.24, 0.16) : vec3(0.44, 0.47, 0.49));
+          vec3 fc = rF < 0.5 ? pow(vec3(0.76, 0.75, 0.72), vec3(2.2))
+                  : (rF < 0.78 ? pow(vec3(0.33, 0.24, 0.16), vec3(2.2))
+                               : pow(vec3(0.44, 0.47, 0.49), vec3(2.2)));
           // sticlă: întunecată la bază (interior), benzi de reflexie discrete
           float gt = clamp((fv - sill) / hWin, 0.0, 1.0);
-          vec3 gc = mix(vec3(0.13, 0.16, 0.2), vec3(0.34, 0.42, 0.5), gt);
+          vec3 gc = mix(pow(vec3(0.13, 0.16, 0.2), vec3(2.2)),
+                        pow(vec3(0.34, 0.42, 0.5), vec3(2.2)), gt);
           float q = fract((du * 0.8 + gt * 1.1) * 0.62 + rC * 5.0);
           float band = step(q, 0.14) * 0.35 + step(abs(q - 0.55), 0.06) * 0.25;
           vec3 N = normalize(vWN) * (float(gl_FrontFacing) * 2.0 - 1.0);
@@ -840,10 +836,10 @@ export function buildBlockFacades(THREE, buildings, opts = {}) {
           float dr = length(dc * vec2(1.0, 1.15));
           float dishM = (1.0 - smoothstep(0.36, 0.42, dr)) * dish;
           float dishRim = smoothstep(0.3, 0.36, dr) * (1.0 - smoothstep(0.4, 0.44, dr)) * dish;
-          fcol = mix(fcol, vec3(0.42, 0.44, 0.46), dishM * 0.9);
-          fcol = mix(fcol, vec3(0.62, 0.64, 0.66), dishRim * 0.8);
+          fcol = mix(fcol, pow(vec3(0.42, 0.44, 0.46), vec3(2.2)), dishM * 0.9);
+          fcol = mix(fcol, pow(vec3(0.62, 0.64, 0.66), vec3(2.2)), dishRim * 0.8);
           float arm = step(abs(dc.y + 0.05), 0.03) * step(0.0, dc.x) * step(dc.x, 0.55) * dish;
-          fcol = mix(fcol, vec3(0.35, 0.37, 0.39), arm * 0.9);
+          fcol = mix(fcol, pow(vec3(0.35, 0.37, 0.39), vec3(2.2)), arm * 0.9);
 
           // --- noapte: ferestre aprinse (cald/rece, cu cortine)
           float lit = step(rL, fLitFrac) * uNight * inWin;

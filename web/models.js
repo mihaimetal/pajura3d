@@ -702,7 +702,7 @@ export function createModels(THREE) {
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(t, 64, 26);
-      const tex = new THREE.CanvasTexture(c);
+      const tex = track(new THREE.CanvasTexture(c));
       tex.colorSpace = THREE.SRGBColorSpace;
       routeTextures.set(t, tex);
       routeMats.set(t, track(new THREE.MeshBasicMaterial({ map: tex, toneMapped: false })));
@@ -710,7 +710,7 @@ export function createModels(THREE) {
     if (!routeGeomCache.has(t)) {
       // slightly in front of the body face (z=9.0) and clear of the
       // windscreen (top at y=2.50) so nothing z-fights
-      const g = new THREE.PlaneGeometry(1.50, 0.40);
+      const g = track(new THREE.PlaneGeometry(1.50, 0.40));
       g.translate(0, 2.60, 9.06);
       routeGeomCache.set(t, g);
     }
@@ -746,8 +746,9 @@ export function createModels(THREE) {
     const bodyGeom = track(buildPersonBody(THREE));
     const headGeom = track(buildPersonHead(THREE));
     const bagGeom = track(buildPersonBag(THREE));
-    // plain (non-injected) attribute set for the bag, so it can share personMat
-    limbTag(bagGeom, THREE, [0, 0, 0], 0);
+    // the tote hangs from the RIGHT hand, so it swings with the right arm:
+    // same shoulder pivot + amplitude (see buildPersonBody, sx > 0 arm)
+    limbTag(bagGeom, THREE, [0.235, 1.44, 0], 0.30);
 
     // safe defaults until fill() runs: standing, full height. Plain
     // per-vertex attributes (constant) so they work for any instance count;
@@ -782,7 +783,7 @@ export function createModels(THREE) {
         if (fn) fn(i, rec);
         ph[i] = rec.phase; fq[i] = rec.freq; mv[i] = rec.move; sc[i] = rec.scale;
       }
-      for (const geom of [bodyGeom, headGeom]) {
+      for (const geom of [bodyGeom, headGeom, bagGeom]) {
         geom.setAttribute('aPhase', new THREE.InstancedBufferAttribute(ph, 1));
         geom.setAttribute('aFreq', new THREE.InstancedBufferAttribute(fq, 1));
         geom.setAttribute('aMove', new THREE.InstancedBufferAttribute(mv, 1));
