@@ -298,10 +298,14 @@ export function createSurfaces(THREE, opts = {}) {
         g.addColorStop(0.78, '#d8e5ee');
         g.addColorStop(1.00, '#e9eef0');
       } else {
+        // dark blue overhead, cooling to the horizon, then a thin warm
+        // orange city-glow band at the very bottom (screen bottom)
         g.addColorStop(0.00, '#04070d');
-        g.addColorStop(0.55, '#0d1524');
-        g.addColorStop(0.85, '#1b2740');
-        g.addColorStop(1.00, '#243149');
+        g.addColorStop(0.52, '#0c1422');
+        g.addColorStop(0.80, '#1a2438');
+        g.addColorStop(0.92, '#2e3450');
+        g.addColorStop(0.975, '#5f4630');
+        g.addColorStop(1.00, '#77522f');
       }
       ctx.fillStyle = g;
       ctx.fillRect(0, 0, w, h);
@@ -323,13 +327,15 @@ export function createSurfaces(THREE, opts = {}) {
   skyNight.wrapS = skyNight.wrapT = THREE.ClampToEdgeWrapping;
 
   // ------------------------------------------------------------- materiale
+  // night tints: streets/concrete/pads lean slightly warm (street-light
+  // ambience), grass/water/rail stay cool under the moon
   const NIGHT_TINT = {
-    road: '#59626e',
+    road: '#62605a',
     grass: '#49544b',
-    concrete: '#565e68',
+    concrete: '#5e5b54',
     water: '#152438',
     rail: '#4e565f',
-    pad: '#4c545e',
+    pad: '#55524a',
   };
 
   function lam(map, extra) {

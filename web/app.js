@@ -834,8 +834,10 @@ const NIGHT_STYLE = {
 function applyNight() {
   if (nightMode) {
     hemiLight.color.set('#2c3a58');
-    hemiLight.groundColor.set('#12161f');
-    hemiLight.intensity = 0.45;
+    // warm-ish ground colour: vertical faces (facades, tree trunks) mix
+    // sky+ground, so they pick up a faint street-glow tint
+    hemiLight.groundColor.set('#2b2318');
+    hemiLight.intensity = 0.65;
     // soarele devine lună: rece, slabă, din alta parte, fără umbre
     sunLight.color.set('#a9bcdf');
     sunLight.intensity = 0.5;
@@ -850,7 +852,7 @@ function applyNight() {
     scene.fog.far = 4200;
     scene.background = surfaces.skyNight;
     scene.environment = envNight;
-    scene.environmentIntensity = 0.45;
+    scene.environmentIntensity = 0.55;
     renderer.toneMappingExposure = 1.0;
   } else {
     hemiLight.color.set('#cfe4f7');

@@ -203,6 +203,15 @@ function buildPersonHeadGeometry(THREE) {
 const BUS_WIRE_Y = 5.5;
 const BUS_LEN = 12.0;
 
+// Night headlight beams (task 15): every moving vehicle throws a soft
+// additive light pool on the road ahead, fading over ~15-25 m. The pool is
+// an instanced ground quad stretched along the vehicle's heading; the
+// width only sets the quad size, the texture fades the edges softly.
+const BEAM_LEN_CAR = 19;   // m ahead of the car's front bumper
+const BEAM_LEN_BUS = 25;   // m for trolleybuses/trams (longer vehicles)
+const BEAM_W_CAR = 5.2;
+const BEAM_W_BUS = 7.0;
+
 // straight bar from (y0, z0) to (y1, z1) in the local Y-Z plane, at lateral x
 function barBetween(THREE, x, y0, z0, y1, z1, w, color) {
   const dy = y1 - y0, dz = z1 - z0;
@@ -581,6 +590,14 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   const _m = new THREE.Matrix4();
   const _v = new THREE.Vector3();
   const _col = new THREE.Color();
+  // separate scratch for the vehicle light beams (writeCarMatrix/updateBuses
+  // still need _m for the vehicle body matrices)
+  const _bm = new THREE.Matrix4();
+  const _bv = new THREE.Vector3();
+  // created after the bus meshes exist (they need nLightCars + nBuses);
+  // see the "night vehicle lights" section below
+  let beamMesh = null;
+  let busLightMesh = null;
 
   function makeInstanced(geom, mat, count, name, dynamic) {
     const mesh = new THREE.InstancedMesh(geom, mat, Math.max(count, 1));
@@ -747,6 +764,14 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     if (li >= 0) {
       carHeadMesh.setMatrixAt(li, _m);
       carTailMesh.setMatrixAt(li, _m);
+      // headlight beam: quad starts at the front bumper, stretches ahead
+      if (beamMesh) {
+        _bm.makeRotationY(yaw);
+        _bm.scale(_bv.set(BEAM_W_CAR, 1, BEAM_LEN_CAR));
+        _bm.setPosition(
+          wx + Math.sin(yaw) * 2.3, wy + 0.14, wz + Math.cos(yaw) * 2.3);
+        beamMesh.setMatrixAt(li, _bm);
+      }
     }
   }
   for (let i = 0; i < nCars; i++) {
@@ -888,6 +913,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     carsMesh.instanceMatrix.needsUpdate = true;
     carHeadMesh.instanceMatrix.needsUpdate = true;
     carTailMesh.instanceMatrix.needsUpdate = true;
+    if (beamMesh) beamMesh.instanceMatrix.needsUpdate = true;
   }
 
   // -------------------------------------------------------------- people
@@ -1508,6 +1534,59 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   if (stripeMesh.instanceColor) stripeMesh.instanceColor.needsUpdate = true;
   if (tramMesh.instanceColor) tramMesh.instanceColor.needsUpdate = true;
 
+  // ------------------------------------------------- night vehicle lights
+  // (1) headlight beam pools: one instanced additive quad per moving
+  //     vehicle — cars first (instance li = carLightIdx), then buses
+  //     (li = nLightCars + bus index). Rewritten every frame by
+  //     writeCarMatrix / updateBuses with the vehicle's yaw.
+  // (2) head/tail light bars for trolleybuses/trams (cars already have
+  //     carHeadMesh/carTailMesh): white front + red rear, one merged
+  //     geometry sharing the vehicle matrix.
+  {
+    const beamGeom = new THREE.PlaneGeometry(1, 1);
+    beamGeom.rotateX(-Math.PI / 2);
+    beamGeom.translate(0, 0, 0.5); // origin at the vehicle, extends +Z
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = 128;
+    const c2 = cv.getContext('2d');
+    // brightest at the vehicle end (canvas top = uv v=1 = quad z=0),
+    // fading forward and to the sides
+    const grad = c2.createRadialGradient(64, 12, 4, 64, 12, 112);
+    grad.addColorStop(0.00, 'rgba(255, 243, 208, 0.55)');
+    grad.addColorStop(0.30, 'rgba(255, 228, 172, 0.24)');
+    grad.addColorStop(0.62, 'rgba(255, 214, 154, 0.07)');
+    grad.addColorStop(1.00, 'rgba(255, 204, 142, 0)');
+    c2.fillStyle = grad;
+    c2.fillRect(0, 0, 128, 128);
+    const beamTex = new THREE.CanvasTexture(cv);
+    beamTex.colorSpace = THREE.SRGBColorSpace;
+    const beamMat = new THREE.MeshBasicMaterial({
+      map: beamTex, transparent: true, depthWrite: false,
+      blending: THREE.AdditiveBlending, toneMapped: false,
+    });
+    beamMesh = makeInstanced(beamGeom, beamMat, nLightCars + nBuses,
+      'traffic-headlight-beams', true);
+    beamMesh.renderOrder = 2;
+    beamMesh.visible = night;
+
+    const vlGeom = mergeParts([
+      partBox(THREE, 1.90, 0.14, 0.10, 0, 0.62, BUS_LEN / 2 + 0.06, '#fff3d2'),
+      partBox(THREE, 2.00, 0.13, 0.10, 0, 0.66, -BUS_LEN / 2 - 0.06, '#ff4828'),
+    ]);
+    busLightMesh = makeInstanced(vlGeom,
+      new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false }),
+      nBuses, 'traffic-bus-lights', true);
+    busLightMesh.visible = night;
+
+    // start collapsed: instances are written on the first update() frame
+    _bm.makeScale(1e-4, 1e-4, 1e-4);
+    for (let i = 0; i < beamMesh.count; i++) beamMesh.setMatrixAt(i, _bm);
+    beamMesh.instanceMatrix.needsUpdate = true;
+    _m.makeScale(1e-4, 1e-4, 1e-4);
+    for (let i = 0; i < nBuses; i++) busLightMesh.setMatrixAt(i, _m);
+    busLightMesh.instanceMatrix.needsUpdate = true;
+  }
+
   // building bbox cache + point test, for the U-turn arc obstacle check
   let bldBoxes = null;
   function getBldBoxes() {
@@ -1643,12 +1722,21 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         let hy = sw.swy * sp + sw.uy * cp;
         const hl = Math.hypot(hx, hy) || 1;
         hx /= hl; hy /= hl;
-        _m.makeRotationY(Math.atan2(hx, -hy));
+        const syaw = Math.atan2(hx, -hy);
+        _m.makeRotationY(syaw);
         _m.setPosition(wx, sw.wy + 0.02, -wy);
         b.mesh.setMatrixAt(b.mi, _m);
         if (r.mode !== 'tram') {
           stripeMesh.setMatrixAt(b.mi, _m);
           displayMesh.setMatrixAt(b.mi, _m);
+        }
+        if (busLightMesh) busLightMesh.setMatrixAt(i, _m);
+        if (beamMesh) {
+          _bm.makeRotationY(syaw);
+          _bm.scale(_bv.set(BEAM_W_BUS, 1, BEAM_LEN_BUS));
+          _bm.setPosition(
+            wx + Math.sin(syaw) * 6.3, sw.wy + 0.16, -wy + Math.cos(syaw) * 6.3);
+          beamMesh.setMatrixAt(nLightCars + i, _bm);
         }
         continue;
       }
@@ -1685,11 +1773,21 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         stripeMesh.setMatrixAt(b.mi, _m);
         displayMesh.setMatrixAt(b.mi, _m);
       }
+      if (busLightMesh) busLightMesh.setMatrixAt(i, _m);
+      if (beamMesh) {
+        _bm.makeRotationY(yaw);
+        _bm.scale(_bv.set(BEAM_W_BUS, 1, BEAM_LEN_BUS));
+        _bm.setPosition(
+          px + Math.sin(yaw) * 6.3, pY + 0.14, -py + Math.cos(yaw) * 6.3);
+        beamMesh.setMatrixAt(nLightCars + i, _bm);
+      }
     }
     trolMesh.instanceMatrix.needsUpdate = true;
     tramMesh.instanceMatrix.needsUpdate = true;
     stripeMesh.instanceMatrix.needsUpdate = true;
     displayMesh.instanceMatrix.needsUpdate = true;
+    if (busLightMesh) busLightMesh.instanceMatrix.needsUpdate = true;
+    if (beamMesh) beamMesh.instanceMatrix.needsUpdate = true;
   }
 
   // --- overhead wires: thin smooth lines + support poles + span arms
@@ -1842,21 +1940,128 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   lampMesh.instanceMatrix.needsUpdate = true;
   lampMesh.visible = night;
 
+  // ------------------------------------------------- street lamp posts
+  // Lamp posts along every street tagged lit=yes in the road data plus all
+  // primary/secondary/tertiary roads: ~27 m spacing, standing on the
+  // pavement, alternating sides on wide carriageways (w >= 11 m). Spots
+  // that would fall inside another carriageway (junction mouths) or within
+  // 7 m of a wire-corridor lamp are skipped. The glowing head is baked into
+  // the geometry (vertex colours, unlit material); the arm points at the
+  // road centre through the instance yaw.
+  let lampPostMesh = null;
+  const lampPoolX = [], lampPoolZ = [], lampPoolY = [], lampPoolS = [];
+  const lampedRoads = new Set();
+  {
+    // coarse grid of the corridor-lamp positions (avoid double lighting)
+    const CG = 12;
+    const cGridL = new Map();
+    for (let i = 0; i < lampXs.length; i++) {
+      const k = Math.floor(lampXs[i] / CG) + ':' + Math.floor(lampZs[i] / CG);
+      let a = cGridL.get(k);
+      if (!a) { a = []; cGridL.set(k, a); }
+      a.push(i);
+    }
+    const nearCorridorLamp = (x, z) => {
+      const gx = Math.floor(x / CG), gz = Math.floor(z / CG);
+      for (let ax = -1; ax <= 1; ax++) {
+        for (let az = -1; az <= 1; az++) {
+          const a = cGridL.get((gx + ax) + ':' + (gz + az));
+          if (!a) continue;
+          for (const i of a) {
+            const ddx = lampXs[i] - x, ddz = lampZs[i] - z;
+            if (ddx * ddx + ddz * ddz < 49) return true; // < 7 m
+          }
+        }
+      }
+      return false;
+    };
+
+    const spX = [], spY = [], spZ = [], spYaw = [];
+    // scene.json stores `lit` as a boolean (older data used 'yes')
+    const isLamped = (r) => r.lit === true || r.lit === 'yes' ||
+      r.kind === 'primary' || r.kind === 'secondary' || r.kind === 'tertiary';
+    allRoads.forEach((r, ri) => {
+      const pts = r.pts || [];
+      if (pts.length < 2 || !isLamped(r)) return;
+      const path = makePath(pts);
+      const SPACING = 27;
+      if (path.len < SPACING) return;
+      const w = Math.max(r.w || 4, 3);
+      const wide = w >= 11;
+      let side = rng() < 0.5 ? 1 : -1;
+      let placed = 0;
+      for (let s = 8 + rng() * 8; s < path.len - 5;
+           s += SPACING + (rng() - 0.5) * 6) {
+        const seg = posAt(path, s, 0, _P);
+        const dx = path.segDX[seg], dy = path.segDY[seg];
+        // pavement side (same offset convention as the wire-corridor lamps:
+        // world X += dy·off, world Z += dx·off); wide streets alternate
+        const off = side * (w / 2 + 1.3);
+        if (wide) side = -side;
+        const lx = _P.x + dy * off;
+        const ly = _P.y - dx * off; // scene coords (world Z = -ly)
+        // keep junction mouths clear: no post inside another carriageway
+        if (insideExtendedCarriageway(lx, ly, ri, dx, dy)) continue;
+        if (nearCorridorLamp(lx, -ly)) continue;
+        spX.push(lx); spY.push(ribbonY[ri] - 0.1); spZ.push(-ly);
+        // arm (+Z local) points from the post towards the road centre
+        spYaw.push(Math.atan2(-dy * off, -dx * off));
+        // light pool centred over the carriageway (small bias towards the
+        // post's side) so both halves of the road get light
+        const pOff = (off > 0 ? 1.5 : -1.5) - off;
+        lampPoolX.push(lx + dy * pOff);
+        lampPoolZ.push(-ly + dx * pOff);
+        lampPoolY.push(ribbonY[ri] + 0.18);
+        lampPoolS.push(40 + rng() * 8);
+        placed++;
+      }
+      if (placed) lampedRoads.add(ri);
+    });
+
+    if (spX.length) {
+      const postGeom = mergeParts([
+        partBox(THREE, 0.14, 7.20, 0.14, 0, 3.60, 0, '#3a4149'),       // pole
+        partBox(THREE, 0.09, 0.09, 1.70, 0, 7.05, 0.85, '#3a4149'),    // arm
+        partBox(THREE, 0.44, 0.15, 0.28, 0, 6.93, 1.62, '#ffd98a'),    // head
+      ]);
+      lampPostMesh = makeInstanced(postGeom,
+        new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false }),
+        spX.length, 'traffic-lamp-posts', false);
+      for (let i = 0; i < spX.length; i++) {
+        _m.makeRotationY(spYaw[i]);
+        _m.setPosition(spX[i], spY[i], spZ[i]);
+        lampPostMesh.setMatrixAt(i, _m);
+      }
+      lampPostMesh.instanceMatrix.needsUpdate = true;
+      lampPostMesh.visible = night;
+    }
+  }
+
   // ------------------------------------------------- night light pools
-  // Warm pools of light on the ground: one under every wire-corridor lamp,
-  // plus pools scattered along every drivable road (~32 m spacing, the way
-  // street lights actually sit), so the whole neighbourhood reads as lit at
-  // night, not just the transit corridors. Additive radial-gradient quads,
-  // visible only at night (setNight).
+  // Warm pools of light on the ground. Wide, soft, overlapping pools sit
+  // under every lamp (wire-corridor lamps + the street lamp posts above),
+  // so lit streets read as continuously lit with ~25-30 m spacing. The
+  // ground quads don't illuminate facades/trees themselves — the warm
+  // hemisphere ground colour in app.js supplies that ambient glow. A
+  // second, dimmer pool set fills the drivable roads that got no lamp
+  // posts, so unlit residential streets never read as pitch black.
+  // Additive radial-gradient quads, visible only at night (setNight).
   let poolMesh = null;
+  let fillMesh = null;
   {
     const cv = document.createElement('canvas');
     cv.width = cv.height = 128;
     const c2 = cv.getContext('2d');
-    const grad = c2.createRadialGradient(64, 64, 4, 64, 64, 62);
-    grad.addColorStop(0.00, 'rgba(255, 216, 152, 0.80)');
-    grad.addColorStop(0.35, 'rgba(255, 198, 122, 0.34)');
-    grad.addColorStop(0.75, 'rgba(255, 182, 102, 0.09)');
+    // softer than the old tight pools: gentle falloff so neighbours overlap
+    // into a continuous glow without blowing the road out to white
+    const grad = c2.createRadialGradient(64, 64, 2, 64, 64, 63);
+    // NOTE: additive in LINEAR space over a ~0.06-linear night road. Grazing
+    // street-level views minify the texture, which averages the gradient
+    // down, so the centre alpha has to carry a healthy margin (~0.20).
+    grad.addColorStop(0.00, 'rgba(255, 214, 150, 0.20)');
+    grad.addColorStop(0.35, 'rgba(255, 200, 130, 0.100)');
+    grad.addColorStop(0.65, 'rgba(255, 186, 112, 0.040)');
+    grad.addColorStop(0.85, 'rgba(255, 176, 100, 0.012)');
     grad.addColorStop(1.00, 'rgba(255, 170, 90, 0)');
     c2.fillStyle = grad;
     c2.fillRect(0, 0, 128, 128);
@@ -1865,40 +2070,25 @@ export function createTraffic(THREE, scene, data, opts = {}) {
 
     const poolGeom = new THREE.PlaneGeometry(1, 1);
     poolGeom.rotateX(-Math.PI / 2);
-    const poolMat = new THREE.MeshBasicMaterial({
-      map: poolTex, transparent: true, depthWrite: false,
+    const mkPoolMat = (color) => new THREE.MeshBasicMaterial({
+      map: poolTex, transparent: true, depthWrite: false, color,
       blending: THREE.AdditiveBlending, toneMapped: false,
     });
 
     const px = [], py = [], pz = [], ps = [];
-    // under the corridor lamps
+    // under the wire-corridor lamps
     for (let i = 0; i < lampXs.length; i++) {
       px.push(lampXs[i]); py.push(lampGYs[i]); pz.push(lampZs[i]);
-      ps.push(26 + rng() * 6);
+      ps.push(34 + rng() * 6);
     }
-    // along the drivable roads, alternating sides like real lamp posts
-    const SPACING = 32;
-    allRoads.forEach((r, ri) => {
-      const pts = r.pts || [];
-      if (pts.length < 2 || !isDrivable(r.kind)) return;
-      const path = makePath(pts);
-      if (path.len < SPACING) return;
-      const w = Math.max(r.w || 4, 3);
-      let k = 0;
-      for (let s = 10 + rng() * 12; s < path.len - 6; s += SPACING + (rng() - 0.5) * 10) {
-        const seg = posAt(path, s, 0, _P);
-        const ax2 = path.segDX[seg], ay2 = path.segDY[seg];
-        // alternate sides of the carriageway, same offset convention as the
-        // wire-corridor lamps (world X += dy·off, world Z += dx·off)
-        const off = ((k++ % 2) ? 1 : -1) * w * 0.30;
-        px.push(_P.x + ay2 * off);
-        py.push(ribbonY[ri] + 0.18);
-        pz.push(-(_P.y - ax2 * off));
-        ps.push(20 + rng() * 8);
-      }
-    });
+    // under the street lamp posts (shifted towards the road centre)
+    for (let i = 0; i < lampPoolX.length; i++) {
+      px.push(lampPoolX[i]); py.push(lampPoolY[i]); pz.push(lampPoolZ[i]);
+      ps.push(lampPoolS[i]);
+    }
 
-    poolMesh = makeInstanced(poolGeom, poolMat, px.length, 'traffic-night-pools', false);
+    poolMesh = makeInstanced(poolGeom, mkPoolMat(), px.length,
+      'traffic-night-pools', false);
     for (let i = 0; i < px.length; i++) {
       _m.identity();
       _m.scale(_v.set(ps[i], 1, ps[i]));
@@ -1908,6 +2098,35 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     poolMesh.instanceMatrix.needsUpdate = true;
     poolMesh.renderOrder = 2; // after the opaque ground/roads
     poolMesh.visible = night;
+
+    // dim ambient fill along the unlit drivable roads
+    const fx = [], fy = [], fz = [], fs = [];
+    allRoads.forEach((r, ri) => {
+      const pts = r.pts || [];
+      if (pts.length < 2 || !isDrivable(r.kind)) return;
+      if (lampedRoads.has(ri)) return;
+      const path = makePath(pts);
+      if (path.len < 40) return;
+      for (let s = 12 + rng() * 14; s < path.len - 8;
+           s += 30 + (rng() - 0.5) * 8) {
+        const seg = posAt(path, s, 0, _P);
+        fx.push(_P.x); fy.push(ribbonY[ri] + 0.17); fz.push(-_P.y);
+        fs.push(44 + rng() * 8);
+      }
+    });
+    if (fx.length) {
+      fillMesh = makeInstanced(poolGeom, mkPoolMat('#c9b795'), fx.length,
+        'traffic-night-fill', false);
+      for (let i = 0; i < fx.length; i++) {
+        _m.identity();
+        _m.scale(_v.set(fs[i], 1, fs[i]));
+        _m.setPosition(fx[i], fy[i], fz[i]);
+        fillMesh.setMatrixAt(i, _m);
+      }
+      fillMesh.instanceMatrix.needsUpdate = true;
+      fillMesh.renderOrder = 2;
+      fillMesh.visible = night;
+    }
   }
 
   // -------------------------------------------------------------- stops
@@ -2284,6 +2503,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       wires: wireSources.length, stops: stopSpots.length, crossings: nCrossStripes,
       trees: nTrees, parkedLots: lotSpots.length,
       onCarriageway: onCarriageway,
+      lampPosts: lampPostMesh ? lampPostMesh.count : 0,
+      lampedRoads: lampedRoads.size,
     },
     update(dt, elapsedTime) {
       if (!visible) return;
@@ -2326,13 +2547,17 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       visible = !!v;
       group.visible = visible;
     },
-    // day/night: car head/tail lights + street lamps on the wire poles
+    // day/night: car + bus lights, headlight beams, street lamps, light pools
     setNight(v) {
       night = !!v;
       carHeadMesh.visible = night;
       carTailMesh.visible = night;
       lampMesh.visible = night;
+      if (beamMesh) beamMesh.visible = night;
+      if (busLightMesh) busLightMesh.visible = night;
+      if (lampPostMesh) lampPostMesh.visible = night;
       if (poolMesh) poolMesh.visible = night;
+      if (fillMesh) fillMesh.visible = night;
     },
     // LineMaterial needs the drawing-buffer size for its px linewidth
     setResolution(w, h) {
