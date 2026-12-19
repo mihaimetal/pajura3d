@@ -88,13 +88,17 @@ const SKIN_COLORS = [
 
 const BAG_COLORS = ['#3a2f28', '#7a1f1f', '#1f3a5c', '#4a4438', '#20242a'];
 
-// Trolleybus stripe / tram body tints (same spirit as traffic.js).
+// Livery: trolleybuses are Bucharest green with a white stripe (bodyCol
+// below + white stripe geometry), so TROLLEY_STRIPES is kept only as the
+// generic accent palette. Trams ride on a white body with a per-instance
+// yellow / red stripe (traffic.js tints the stripe mesh), which keeps them
+// clearly distinct from the green trolleys.
 const TROLLEY_STRIPES = ['#2e7d4f', '#1f6fb2', '#b23a2f', '#e0b23c', '#00838f'];
-const TRAM_COLORS = ['#c8342b', '#e0b23c', '#3a6ea5', '#78909c'];
+const TRAM_COLORS = ['#e0b23c', '#c8342b'];
 
 // ------------------------------------------------------------------ constants
 
-const BUS_WIRE_Y = 5.5;   // contact-wire height (traffic.js)
+const BUS_WIRE_Y = 6.0;   // contact-wire height (traffic.js): ~6 m span wires
 const ART_LEN = 18.0;     // articulated length: front section + bellows + rear
 
 // Car body styles (metres). Origin on the ground under the centre, front +Z.
@@ -425,7 +429,9 @@ function buildTransit(THREE, kind, lod) {
   const W = 2.50;
   const trol = kind === 'trolleybus';
   const tram = kind === 'tram';
-  const bodyCol = trol ? '#ece8dd' : '#ffffff'; // troleibuz: crem; others tint per instance
+  // troleibuz: Bucharest green body (+ white stripe); bus/tram: white body,
+  // stripe tinted per instance by traffic.js
+  const bodyCol = trol ? '#2e7d4f' : '#ffffff';
   const paint = [], trim = [];
 
   const section = (z0, z1, withFront) => {

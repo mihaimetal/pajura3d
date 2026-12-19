@@ -1563,12 +1563,15 @@ function applyStartView() {
     ', ' + L.toFixed(0) + ' m');
 }
 
-// street-level camera at (px, pz) world coords, looking along (wx, wz)
-function placeStreetCam(px, pz, wx, wz) {
+// street-level camera at (px, pz) world coords, looking along (wx, wz).
+// `lat` slides the camera sideways (metres, right of the view direction):
+// 0 keeps it on the carriageway centre line, the default 5 puts it by the
+// right kerb (pavement tree rows live there).
+function placeStreetCam(px, pz, wx, wz, lat = 5) {
   const L = Math.hypot(wx, wz) || 1;
   wx /= L; wz /= L;
   const rx = -wz, rz = wx; // right of the view direction
-  camera.position.set(px - wx * 45 + rx * 5, 3.8, pz - wz * 45 + rz * 5);
+  camera.position.set(px - wx * 45 + rx * lat, 3.8, pz - wz * 45 + rz * lat);
   controls.target.set(px + wx * 60 + rx * 1, 1.8, pz + wz * 60 + rz * 1);
   camera.lookAt(controls.target);
   controls.update();
@@ -1601,13 +1604,16 @@ function applyStreetView() {
       if (d2 < bestD) {
         bestD = d2;
         const L = Math.sqrt(L2) || 1;
-        best = [dx / L, dy / L];
+        // keep the projected point on the segment too: the camera stands on
+        // the road centre line, not by the stop (which sits at the kerb,
+        // inside the pavement tree row)
+        best = [dx / L, dy / L, ax + dx * t, ay + dy * t];
       }
     }
   }
-  const dir = best || [1, 0];
-  // world coords: X = x, Z = -y
-  placeStreetCam(stop.p[0], -stop.p[1], dir[0], -dir[1]);
+  const dir = best || [1, 0, stop.p[0], stop.p[1]];
+  // world coords: X = x, Z = -y; lat 0 = carriageway centre
+  placeStreetCam(dir[2], -dir[3], dir[0], -dir[1], 0);
 }
 
 // vedere la stradă de-a lungul unui traseu de transport (hash #street86):
@@ -1648,7 +1654,14 @@ function applyDriduView() {
 // în dreapta). Direcția străzii se citește din sceneData.roads (segmentul lui
 // Strada Pajurei cel mai apropiat de punctul de referință), nu se ghicește.
 function applyPajurei24View() {
-  const P = [330, 272]; // coordonate de scenă: x est, y nord (nr. 24)
+  // x 339 în loc de 330: la x 330 un troleibuz de 18 m pe banda dreaptă trecea
+  // chiar lângă cameră la sim=12 (corpul acoperea -12..+5 m de-a lungul axului
+  // privirii) și ascundea pavilionul; nicio glisare laterală nu rezolvă un
+  // vehicul adiacent. Cu punctul ~9 m mai la est pe același Strada Pajurei,
+  // troleibuzul rămâne complet în spate, iar pavilionul + banda de parcare
+  // devin vizibile în dreapta cadrului (troleibuzul care vine spre noi stă
+  // în perspectiva mijlocie, ca în fotografia de referință).
+  const P = [339, 272]; // coordonate de scenă: x est, y nord
   // segmentul de drum cu numele de Pajurei cel mai apropiat de punct
   let best = null, bestD = Infinity;
   for (const r of (sceneData.roads || [])) {
@@ -1674,17 +1687,26 @@ function applyPajurei24View() {
   const L = Math.hypot(dx, dy) || 1;
   dx /= L; dy /= L;
   if (dx < 0) { dx = -dx; dy = -dy; } // privirea spre est (x crește)
-  // world: X = x, Z = -y; camera pe axul benzii, la înălțimea ochilor;
-  // ținta la ~60 m în fața, pe axul străzii. FOV vertical mai larg decât
-  // restul vedelor (62°), ca cadrul să semene cu panorama Street View.
+  // world: X = x, Z = -y; camera la înălțimea ochilor, glisată ~1.5 m spre
+  // bordura stângă (stânga privirii = nord = perpendiculara (-dy, dx)): pe
+  // axul benzii trecea troleibuzul liniei 86 (benza dreapta ±1.8 m), care
+  // umplea jumătatea din dreapta cadrul și ascundea pavilionul. Ținta rămâne
+  // paralelă axului străzii, la ~60 m. FOV vertical mai larg decât restul
+  // vedelor (62°), ca cadrul să semene cu panorama Street View.
+  const lx = -dy, lz = dx; // stânga privirii, în coordonate de scenă
+  const camX = qx + lx * 1.5, camY = qy + lz * 1.5;
   camera.fov = 62;
   camera.updateProjectionMatrix();
-  camera.position.set(qx, 2.5, -qy);
-  controls.target.set(qx + dx * 60, 2, -(qy + dy * 60));
+  camera.position.set(camX, 2.5, -camY);
+  // ținta la y 0.4, nu 2: cu o privire perfect orizontală polarul camerei
+  // atinge limita controls.maxPolarAngle (0.49π) și OrbitControls o taie,
+  // ridicând ochii de la 2.5 m la ~3.9 m; la 60 m distanță y 0.4 ține
+  // polarul sub limită (înclinare de ~2° în jos, invizibil pe cadrul final).
+  controls.target.set(camX + dx * 60, 0.4, -(camY + dy * 60));
   camera.lookAt(controls.target);
   controls.update();
-  console.log('[paj] pajurei24 view: pe axul Strada Pajurei la (' + qx.toFixed(1) + ', ' +
-    qy.toFixed(1) + '), privire spre est (' + dx.toFixed(2) + ', ' + dy.toFixed(2) + ')');
+  console.log('[paj] pajurei24 view: pe Strada Pajurei la (' + camX.toFixed(1) + ', ' +
+    camY.toFixed(1) + '), privire spre est (' + dx.toFixed(2) + ', ' + dy.toFixed(2) + ')');
 }
 
 // vedere la stradă pe o stradă rezidențială cu blocuri (hash #streetres):

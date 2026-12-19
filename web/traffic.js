@@ -27,6 +27,8 @@
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { Line2 } from 'three/addons/lines/Line2.js';
 import { LineGeometry } from 'three/addons/lines/LineGeometry.js';
+import { LineSegments2 } from 'three/addons/lines/LineSegments2.js';
+import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 import { createVegetation } from './vegetation.js';
 import { createModels } from './models.js';
@@ -136,8 +138,10 @@ function mergeParts(parts) {
 
 // Vehicle and person models come from models.js (buildCar / buildTransit /
 // buildPerson there); this module only places them. BUS_WIRE_Y is the
-// contact-wire height the trolleybus poles / tram pantographs reach.
-const BUS_WIRE_Y = 5.5;
+// trolleybus contact-wire height (models.js trolley poles reach it); trams
+// keep their pantograph wire a bit lower.
+const BUS_WIRE_Y = 6.0;
+const TRAM_WIRE_H = 5.5;
 
 // Night headlight beams (task 15): every moving vehicle throws a soft
 // additive light pool on the road ahead, fading over ~15-25 m. The pool is
@@ -588,6 +592,31 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           yaw: ((rng() * 4) | 0) * Math.PI / 2 + (rng() - 0.5) * 0.3,
         });
         placed++;
+      }
+    }
+    // Perpendicular parking strip in front of the retail pavilion on Strada
+    // Pajurei (scene x ~365-414, south of the carriageway; the complex's
+    // north facade sits at y ~261): 2.5 m bays, ~4.8 m deep, noses pointing
+    // at the building (yaw 0 = +Z world = scene south), a few random gaps.
+    // Each bay centre + 4 inset corners is tested against ALL carriageways
+    // (owner -1), so lot cars never land on a road and the on-carriageway
+    // audit stays at zero.
+    {
+      const BAY_W = 2.5, BAY_D = 4.8, FRONT = 0.8;
+      const FRONT_Y = 261.2;                     // pavilion north facade
+      const bayY = FRONT_Y + FRONT + BAY_D / 2;  // bay centre ~264.4
+      const hw = BAY_W / 2 - 0.35, hd = BAY_D / 2 - 0.35;
+      for (let x = 365.0; x <= 414.0; x += BAY_W) {
+        if (rng() < 0.15) continue;              // occasional empty bay
+        let ok = !insideExtendedCarriageway(x, bayY, -1);
+        if (ok) {
+          ok = !insideExtendedCarriageway(x - hw, bayY - hd, -1) &&
+               !insideExtendedCarriageway(x + hw, bayY - hd, -1) &&
+               !insideExtendedCarriageway(x - hw, bayY + hd, -1) &&
+               !insideExtendedCarriageway(x + hw, bayY + hd, -1);
+        }
+        if (!ok) continue;
+        lotSpots.push({ x, y: bayY, yaw: (rng() - 0.5) * 0.1 });
       }
     }
   }
@@ -1498,8 +1527,9 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   // 18 m articulated trolleybuses and trams from models.js: trolleybus
   // poles reach BUS_WIRE_Y, the tram pantograph its contact wire. Different
   // roof gear, so separate instanced meshes sharing the models.js material.
-  // Trolleybuses additionally get a per-vehicle coloured stripe and the lit
-  // route display ("86") from the model; trams get a coloured body.
+  // Livery: trolleybuses are Bucharest green with a white stripe + the lit
+  // route display ("86") from the model; trams are white with a per-instance
+  // yellow / red stripe (yellow-white / red-white).
   // Geometries/materials belong to models.js — never push through makeInstanced().
   const trolMod = models.trolleybus();
   const tramMod = models.tram();
@@ -1526,22 +1556,26 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     'traffic-trams', true);
   const tramTrim = mkBusMesh(tramMod.trim, tramMod.material, nTram,
     'traffic-trams-trims', true);
+  const tramStripe = mkBusMesh(tramMod.stripe, tramMod.material, nTram,
+    'traffic-trams-stripes', true);
   {
     let ti = 0, mi = 0;
     for (const b of buses) {
       if (b.route.mode === 'tram') {
-        b.mesh = tramPaint; b.trimMesh = tramTrim; b.mi = mi++;
+        // white body + per-instance yellow / red stripe
+        b.mesh = tramPaint; b.trimMesh = tramTrim;
+        b.stripeMesh = tramStripe; b.mi = mi++;
+        _col.set(b.color);
+        tramStripe.setColorAt(b.mi, _col);
       } else {
+        // Bucharest green body + white stripe: the stripe geometry is
+        // already white, so no per-instance tint here
         b.mesh = trolPaint; b.trimMesh = trolTrim;
         b.stripeMesh = trolStripe; b.displayMesh = trolDisplay; b.mi = ti++;
       }
-      _col.set(b.color);
-      if (b.route.mode === 'tram') b.mesh.setColorAt(b.mi, _col); // colourful body
-      else b.stripeMesh.setColorAt(b.mi, _col);                   // light body + colour stripe
     }
   }
-  if (trolStripe.instanceColor) trolStripe.instanceColor.needsUpdate = true;
-  if (tramPaint.instanceColor) tramPaint.instanceColor.needsUpdate = true;
+  if (tramStripe.instanceColor) tramStripe.instanceColor.needsUpdate = true;
 
   // ------------------------------------------------- night vehicle lights
   // (1) headlight beam pools: one instanced additive quad per moving
@@ -1740,10 +1774,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         _m.setPosition(wx, sw.wy + 0.02, -wy);
         b.mesh.setMatrixAt(b.mi, _m);
         b.trimMesh.setMatrixAt(b.mi, _m);
-        if (b.stripeMesh) {
-          b.stripeMesh.setMatrixAt(b.mi, _m);
-          b.displayMesh.setMatrixAt(b.mi, _m);
-        }
+        if (b.stripeMesh) b.stripeMesh.setMatrixAt(b.mi, _m);
+        if (b.displayMesh) b.displayMesh.setMatrixAt(b.mi, _m);
         if (busHeadMesh) busHeadMesh.setMatrixAt(i, _m);
         if (busTailMesh) busTailMesh.setMatrixAt(i, _m);
         if (beamMesh) {
@@ -1784,11 +1816,9 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       _m.setPosition(px, pY, -py);
       b.mesh.setMatrixAt(b.mi, _m);
       b.trimMesh.setMatrixAt(b.mi, _m);
-      if (b.stripeMesh) {
-        // stripe + display follow the body
-        b.stripeMesh.setMatrixAt(b.mi, _m);
-        b.displayMesh.setMatrixAt(b.mi, _m);
-      }
+      // stripe + display follow the body (trams have a stripe, no display)
+      if (b.stripeMesh) b.stripeMesh.setMatrixAt(b.mi, _m);
+      if (b.displayMesh) b.displayMesh.setMatrixAt(b.mi, _m);
       if (busHeadMesh) busHeadMesh.setMatrixAt(i, _m);
       if (busTailMesh) busTailMesh.setMatrixAt(i, _m);
       if (beamMesh) {
@@ -1805,6 +1835,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     trolDisplay.instanceMatrix.needsUpdate = true;
     tramPaint.instanceMatrix.needsUpdate = true;
     tramTrim.instanceMatrix.needsUpdate = true;
+    tramStripe.instanceMatrix.needsUpdate = true;
     if (busHeadMesh) busHeadMesh.instanceMatrix.needsUpdate = true;
     if (busTailMesh) busTailMesh.instanceMatrix.needsUpdate = true;
     if (beamMesh) beamMesh.instanceMatrix.needsUpdate = true;
@@ -1817,14 +1848,18 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   // the route turns near the poles.
   const wireLines = [];
   const poleXs = [], poleYs = [], poleZs = [], poleHs = [];
-  const lampXs = [], lampYs = [], lampZs = [], lampGYs = [];
-  const armX1 = [], armY1 = [], armZ1 = [], armX2 = [], armY2 = [], armZ2 = [];
+  const lampXs = [], lampYs = [], lampZs = [], lampGYs = [], lampYaws = [];
+  // transverse span wires + hangers, flat segment list for LineSegments2
+  const spanPos = [];
   for (const src of wireSources) {
     const pts = chaikin(resamplePoly(src.pts, WIRE_RESAMPLE), 2);
     const n = pts.length;
     const baseYs = vertexYs(pts);
+    // trolleybus pairs hang ~6 m off the span wires; tram pantographs reach
+    // their (lower) single centre wire
+    const wireTop = src.pair ? wireH : TRAM_WIRE_H;
     const wireYs = new Float64Array(n);
-    for (let i = 0; i < n; i++) wireYs[i] = baseYs[i] + wireH;
+    for (let i = 0; i < n; i++) wireYs[i] = baseYs[i] + wireTop;
 
     // contact wires: for trolleybuses a two-wire pair over each direction's
     // lane, for trams a single wire on the centre line. `dirs` holds the
@@ -1873,7 +1908,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       }
     }
 
-    // support poles + cantilever arms every ~poleSpacing m, at the roadside
+    // Tall concrete poles on BOTH sides every ~poleSpacing m. A transverse
+    // span wire crosses between the pole tops; the contact wires hang from
+    // it on short hangers (no solid cantilever arms: a box arm right next to
+    // the camera used to read as a thick bar across the top of the frame).
     const path = makePath(pts);
     const nrCache = new Map(); // segment idx -> nearest road
     let s = 12 + rng() * 8;
@@ -1885,29 +1923,40 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       const roadW = nr ? nr.w : 8;
       const roadY = nr ? nr.y : ROAD_BASE_Y;
       const dx = path.segDX[seg], dy = path.segDY[seg];
-      // roadside = right of the polyline direction
       const offD = roadW / 2 + 0.9;
-      const poleX = cx + dy * offD, poleZ = -(cy - dx * offD);
       const wireY = wireYs[seg] + (wireYs[seg + 1] - wireYs[seg]) * _P.t;
-      poleXs.push(poleX);
-      poleYs.push(roadY - 0.15);
-      poleZs.push(poleZ);
-      poleHs.push(wireY + 0.35 - (roadY - 0.15));
-      // span arms from the pole top towards the wires: one per direction
-      // lane (trolleybuses), one towards the centre line (trams)
+      const topY = wireY + 0.45;
+      // scene point at lateral offset `off` right of the direction (dy, -dx)
+      const sidePt = (off) => [cx + dy * off, -(cy - dx * off)];
+      const poleL = sidePt(-offD), poleR = sidePt(offD);
+      for (const [pp, ss] of [[poleL, -1], [poleR, 1]]) {
+        poleXs.push(pp[0]);
+        poleYs.push(roadY - 0.15);
+        poleZs.push(pp[1]);
+        poleHs.push(topY - (roadY - 0.15));
+        // curved lamp arm over the carriageway, head towards the centre
+        lampXs.push(pp[0]);
+        lampYs.push(topY - 0.35);
+        lampZs.push(pp[1]);
+        lampYaws.push(Math.atan2(dx * ss, -dy * ss));
+        lampGYs.push(roadY + 0.16);
+      }
+      // span wire: left pole top -> right pole top
+      spanPos.push(poleL[0], topY, poleL[1], poleR[0], topY, poleR[1]);
+      // hangers down to every contact wire at this station
       const loA = laneOffs[seg], loB = laneOffs[Math.min(seg + 1, n - 1)];
       const lo = loA + (loB - loA) * _P.t;
-      const armSides = src.pair ? [lo, -lo] : [0];
-      for (const as of armSides) {
-        armX1.push(poleX); armY1.push(wireY - 0.12); armZ1.push(poleZ);
-        armX2.push(cx + dy * as); armY2.push(wireY - 0.12); armZ2.push(-(cy - dx * as));
+      const hangerSides = src.pair ? [lo, -lo] : [0];
+      for (const hs of hangerSides) {
+        const wireOffs = src.pair ? [hs + WIRE_SEP, hs - WIRE_SEP] : [0];
+        for (const off of wireOffs) {
+          const f = (off + offD) / (2 * offD); // position along the span
+          const sx = poleL[0] + (poleR[0] - poleL[0]) * f;
+          const sz = poleL[1] + (poleR[1] - poleL[1]) * f;
+          const wp = sidePt(off);
+          spanPos.push(sx, topY - 0.03, sz, wp[0], wireY, wp[1]);
+        }
       }
-      // street lamp head under the arm tip, towards the carriageway (lit at night)
-      lampXs.push(poleX - dy * 0.55);
-      lampYs.push(wireY - 0.42);
-      lampZs.push(poleZ - dx * 0.55);
-      // ground level under the lamp head (for the night light pool quad)
-      lampGYs.push(roadY + 0.16);
       s += poleSpacing + (rng() - 0.5) * 6;
     }
   }
@@ -1925,35 +1974,33 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   }
   poleMesh.instanceMatrix.needsUpdate = true;
 
-  // arms: unit box along Z, oriented per instance
-  const armGeom = new THREE.BoxGeometry(0.07, 0.07, 1);
-  const armMesh = makeInstanced(armGeom, poleMat, armX1.length, 'traffic-wire-arms', false);
-  for (let i = 0; i < armX1.length; i++) {
-    const dx = armX2[i] - armX1[i], dz = armZ2[i] - armZ1[i];
-    const L = Math.hypot(dx, dz);
-    if (L < 1e-6) {
-      _m.makeRotationY(0);
-      _m.setPosition(armX1[i], armY1[i], armZ1[i]);
-    } else {
-      _m.makeRotationY(Math.atan2(dx, dz));
-      _m.scale(_v.set(1, 1, L));
-      _m.setPosition((armX1[i] + armX2[i]) / 2, armY1[i], (armZ1[i] + armZ2[i]) / 2);
-    }
-    armMesh.setMatrixAt(i, _m);
+  // span wires + hangers: one thin dark LineSegments2 through all stations
+  // (replaces the old solid cantilever arms, which read as a thick bar when
+  // the camera stood under one)
+  if (spanPos.length) {
+    const sg = new LineSegmentsGeometry();
+    sg.setPositions(spanPos);
+    const spanMesh = new LineSegments2(sg, wireLineMat);
+    spanMesh.name = 'traffic-span-wires';
+    spanMesh.frustumCulled = false;
+    group.add(spanMesh);
+    wireLines.push(spanMesh);
+    disposables.push(sg);
   }
-  armMesh.instanceMatrix.needsUpdate = true;
 
-  // street lamps on the wire poles: small warm glowing heads, only visible
-  // at night (setNight); a tiny dark bracket keeps them attached by day
+  // street lamps on the wire poles: a curved dark arm reaching over the
+  // carriageway with a small warm glowing head at its tip, only visible at
+  // night (setNight); the instance yaw points the arm at the road centre
   const lampGeom = mergeParts([
-    partBox(THREE, 0.06, 0.30, 0.06, 0, 0.18, 0, '#3a4147'),   // bracket
-    partBox(THREE, 0.34, 0.12, 0.22, 0, 0, 0, '#ffd98a'),      // glowing head
+    partBox(THREE, 0.05, 0.26, 0.05, 0.05, 0.13, 0, '#3a4147'),  // riser
+    partBox(THREE, 0.34, 0.05, 0.05, 0.22, 0.26, 0, '#3a4147'),  // elbow
+    partBox(THREE, 0.34, 0.12, 0.22, 0.50, 0.24, 0, '#ffd98a'),  // glowing head
   ]);
   const lampMesh = makeInstanced(lampGeom,
     new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false }),
     lampXs.length, 'traffic-street-lamps', false);
   for (let i = 0; i < lampXs.length; i++) {
-    _m.identity();
+    _m.makeRotationY(lampYaws[i]);
     _m.setPosition(lampXs[i], lampYs[i], lampZs[i]);
     lampMesh.setMatrixAt(i, _m);
   }

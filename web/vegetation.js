@@ -72,7 +72,9 @@ const SPECIES = [
   {
     key: 'spruce', h: 14, crownR: 2.4, crownH: 11.8, base: 0.14,
     bark: '#5a4632', trunkR: 0.16, branches: 0, branchTilt: 0, tilt: 0.03,
-    leaf: ['#4a6e42', '#527a48', '#3f6339', '#48703f'],
+    // lifted a step brighter than the old ['#4a6e42'…] set: under sun +
+    // self-shadow the old values read almost black; these stay dark green
+    leaf: ['#5c8751', '#669359', '#517d48', '#5b8a52'],
     conifer: true,
   },
   {
@@ -84,6 +86,10 @@ const SPECIES = [
 ];
 const SPECIES_KEYS = SPECIES.map((s) => s.key);
 const NIGHT_TINT = { r: 0.11, g: 0.16, b: 0.2 }; // dark blue-grey for night foliage
+// Night has almost no light, so the tinted instance colours alone render the
+// crowns as 0,0,0. A faint dark blue-green emissive floor on the leafy
+// material keeps foliage (trees + hedges) dimly visible after dark.
+const NIGHT_EMISSIVE = '#24423a';
 
 // deterministic RNG so a (x, z, seed) always grows the same tree
 function mulberry32(a) {
@@ -170,6 +176,7 @@ export function createVegetation(THREE, opts = {}) {
   const treeRecords = [];   // { x, z, y, sp, spec, height, rotY, tiltX, tiltZ, seed, color }
   const hedgePolys = [];    // arrays of [x, z]
   let group = null;
+  let leafMat = null;       // shared leafy material of the current build()
   let speciesState = [];    // per species: { near, far, trunk, trees }
   let buildRes = [];        // geometries + materials owned by the current build()
 
@@ -356,7 +363,9 @@ export function createVegetation(THREE, opts = {}) {
       const pick = leafCols[(rnd() * leafCols.length) | 0];
       paint(g, (x, y, z, out) => {
         const t2 = Math.min(1, Math.max(0, (y - bot) / sp.crownH));
-        const grad = 0.74 + 0.42 * t2;
+        // higher floor than before: the lower cone layers used to go so dark
+        // the whole crown read as a black blob in sun
+        const grad = 0.86 + 0.3 * t2;
         out[0] = pick.r * grad; out[1] = pick.g * grad; out[2] = pick.b * grad;
       });
       parts.push(g);
@@ -390,7 +399,10 @@ export function createVegetation(THREE, opts = {}) {
     }
     paint(g, (x, y, z, out) => {
       const t = Math.min(1, Math.max(0, (y - bot) / (top - bot)));
-      const grad = 0.66 + 0.5 * Math.pow(t, 1.3);
+      // conifers keep a brighter floor too (see buildConiferNear)
+      const grad = sp.conifer
+        ? 0.84 + 0.36 * Math.pow(t, 1.2)
+        : 0.66 + 0.5 * Math.pow(t, 1.3);
       out[0] = pick.r * grad; out[1] = pick.g * grad; out[2] = pick.b * grad;
     });
     return g;
@@ -571,9 +583,10 @@ export function createVegetation(THREE, opts = {}) {
     const bySpecies = SPECIES.map(() => []);
     for (const rec of treeRecords) bySpecies[rec.sp].push(rec);
 
-    const leafMat = makeLeafMaterial();
+    leafMat = makeLeafMaterial();
     const barkMat = new THREE.MeshLambertMaterial({ vertexColors: true });
     buildRes.push(leafMat, barkMat);
+    applyNightTint();
 
     SPECIES.forEach((sp, si) => {
       const rnd = mulberry32(0x9e37 + si * 7919);
@@ -698,9 +711,15 @@ export function createVegetation(THREE, opts = {}) {
     }
   }
 
+  function applyNightTint() {
+    if (!leafMat) return;
+    leafMat.emissive.set(night ? NIGHT_EMISSIVE : '#000000');
+  }
+
   function setNight(n) {
     night = !!n;
     U.uBack.value = night ? 0.12 : 0.5;
+    applyNightTint();
     refresh();
   }
 
