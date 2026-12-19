@@ -560,10 +560,14 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   // down). Cars parked on the street itself are handled above.
   const lotSpots = [];
   {
-    const lotAreas = (data.areas || []).filter(
-      (a) => a && a.cat === 'parking' &&
-        Array.isArray(a.ring) && a.ring.length >= 3);
-    for (const a of lotAreas) {
+    // keep the original data.areas index so the cars can stand on the area's
+    // actual ribbon Y (0.05 + idx * 0.002)
+    const lotAreas = (data.areas || [])
+      .map((a, i) => ({ a, i }))
+      .filter((e) => e.a && e.a.cat === 'parking' &&
+        Array.isArray(e.a.ring) && e.a.ring.length >= 3);
+    for (const la of lotAreas) {
+      const a = la.a;
       let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
       for (const p of a.ring) {
         if (p[0] < minX) minX = p[0];
@@ -588,7 +592,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         }
         if (clash) continue;
         lotSpots.push({
-          x, y,
+          x, y, areaIdx: la.i,
           yaw: ((rng() * 4) | 0) * Math.PI / 2 + (rng() - 0.5) * 0.3,
         });
         placed++;
@@ -616,7 +620,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
                !insideExtendedCarriageway(x + hw, bayY + hd, -1);
         }
         if (!ok) continue;
-        lotSpots.push({ x, y: bayY, yaw: (rng() - 0.5) * 0.1 });
+        lotSpots.push({ x, y: bayY, yaw: (rng() - 0.5) * 0.1, areaIdx: -1 });
       }
     }
   }
@@ -990,6 +994,48 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     }
   }
 
+  // Surface Y under a scene point (x, y) for anything standing on the ground:
+  // the pavement strip top of a paved road (strips sit above every area
+  // ring), else the containing area's ribbon Y (app.js addAreas draws area i
+  // at 0.05 + i * 0.002; skipped/invalid rings still consume an index), else
+  // the ground plane. No more constant elevations.
+  const GROUND_Y = -0.05; // app.js ground plane
+  const areaYOf = (idx) => 0.05 + idx * 0.002;
+  const paveWOf = new Map(); // roadIdx -> pavement strip width (ep.w)
+  for (const ep of pavementRoads) paveWOf.set(ep.roadIdx, ep.w);
+  function surfaceYAt(x, y) {
+    const nr = nearestRoad(x, y, 14);
+    if (nr && paveWOf.has(nr.road)) {
+      // perpendicular distance to the matched segment's centre line
+      const pw = paveWOf.get(nr.road);
+      let bestD2 = Infinity;
+      for (let i = 0; i < nSegs; i++) {
+        if (segR[i] !== nr.road) continue;
+        const ax = segAX[i], ay = segAY[i];
+        const dx = segBX[i] - ax, dy = segBY[i] - ay;
+        const L2 = dx * dx + dy * dy;
+        let t = L2 > 1e-12 ? ((x - ax) * dx + (y - ay) * dy) / L2 : 0;
+        if (t < 0) t = 0; else if (t > 1) t = 1;
+        const qx = ax + dx * t - x, qy = ay + dy * t - y;
+        const d2 = qx * qx + qy * qy;
+        if (d2 < bestD2) bestD2 = d2;
+      }
+      const dist = Math.sqrt(bestD2);
+      // strip spans PAVE_INNER .. PAVE_INNER + PAVE_W outside the kerb line
+      if (dist >= nr.w / 2 + PAVE_INNER &&
+          dist <= nr.w / 2 + PAVE_INNER + PAVE_W) {
+        return nr.y + PAVE_H;
+      }
+    }
+    const areas = data.areas || [];
+    for (let i = 0; i < areas.length; i++) {
+      const a = areas[i];
+      if (!a || !Array.isArray(a.ring) || a.ring.length < 3) continue;
+      if (pointInRing(x, y, a.ring)) return areaYOf(i);
+    }
+    return GROUND_Y;
+  }
+
   // spread `target` walkers over `items`, proportional to length, capped
   function distribute(target, items, capOf) {
     const n = items.length;
@@ -1050,10 +1096,16 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   }
   {
     // Walkers on the pavement strips of the wider streets: density-based
-    // (about one every 22 m of kerb, so streets never look empty), spread
-    // over BOTH sides of the street and across the pavement width.
-    for (const ep of edgePaths) {
-      const n = Math.max(3, Math.min(30, Math.round(ep.path.len / 22)));
+    // (about one every 22 m of kerb, so streets never look empty), capped
+    // by the person budget, spread over BOTH sides of the street and across
+    // the pavement width.
+    const edgeCounts = distribute(
+      Math.round(personTarget * 0.32), edgePaths,
+      (ep) => Math.max(3, Math.min(30, Math.round(ep.path.len / 22))));
+    for (let ei = 0; ei < edgePaths.length; ei++) {
+      const ep = edgePaths[ei];
+      const n = edgeCounts[ei];
+      if (!n) continue;
       const spacing = ep.path.len / n;
       for (let k = 0; k < n; k++) {
         let s = (k + 0.5) * spacing + (rng() - 0.5) * spacing * 0.6;
@@ -1090,9 +1142,9 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     // People waiting at/near the stops: they stand on the pavement between
     // the kerb and the shelter, shifting in place. Without them the stops
     // (and any street-level view of them) feel empty.
-    let left = Math.max(0, personTarget
-      - Math.round(personTarget * 0.48)
-      - Math.round(personTarget * 0.32));
+    // budget from the ACTUAL walker count (spawn drops included): the total
+    // stays within personTarget
+    let left = Math.max(0, personTarget - people.length);
     const seen = new Set();
     const allPaths = walkPaths.concat(edgePaths);
     const rawStops = (data.stops || []).filter((s) => s && s.p && s.p.length === 2);
@@ -1454,13 +1506,24 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     return ys;
   }
 
+  // OSM transit entries are single-direction: the same mode+ref listed more
+  // than once is a directional pair (reversed polylines), so each entry
+  // spawns vehicles for its own direction only — no [1, -1] doubling.
+  const entryCount = new Map();
+  for (const t of transit) {
+    const key = t.mode + ':' + (t.ref != null ? t.ref : '');
+    entryCount.set(key, (entryCount.get(key) || 0) + 1);
+  }
   // routes with vehicles
   const routes = [];
   for (const t of transit) {
     const path = makePath(t.pts);
     if (path.len < 100) continue;
+    const ref = t.ref != null ? String(t.ref) : '';
     const route = {
-      mode: t.mode, path, baseYs: vertexYs(t.pts),
+      mode: t.mode, ref,
+      directional: (entryCount.get(t.mode + ':' + ref) || 0) >= 2,
+      path, baseYs: vertexYs(t.pts),
       speed: t.mode === 'tram' ? 8 : 9.5,
       stops: [],
     };
@@ -1496,9 +1559,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   const buses = [];
   for (const r of routes) {
     // ~one vehicle per 300 m of route in EACH direction, each on its own side
-    // of the road (right-hand traffic)
+    // of the road (right-hand traffic). A directional entry (same mode+ref
+    // listed twice in the data) covers one direction: spawn once.
     const perDir = Math.max(1, Math.round(r.path.len / 300));
-    for (const dir of [1, -1]) {
+    for (const dir of r.directional ? [1] : [1, -1]) {
       for (let k = 0; k < perDir; k++) {
         buses.push({
           route: r,
@@ -1524,12 +1588,25 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     ' -> wire sources: ' + wireSources.length +
     ' | vehicles: ' + nBuses + ' (trolleybus ' + nTrol + ', tram ' + nTram + ')' +
     ' | people: ' + nPeople + ', cars: ' + nCars);
+  // per-route per-direction vehicle counts (one direction per directional entry)
+  {
+    const perRoute = new Map();
+    for (const b of buses) {
+      const key = b.route.mode + ':' + b.route.ref +
+        (b.route.directional ? ' dir=' + (b.dir > 0 ? '+' : '-') : ' both');
+      perRoute.set(key, (perRoute.get(key) || 0) + 1);
+    }
+    const parts = [];
+    for (const kv of perRoute) parts.push(kv[0] + '=' + kv[1]);
+    console.log('[traffic] vehicles per route/dir: ' + parts.join(', '));
+  }
   // 18 m articulated trolleybuses and trams from models.js: trolleybus
   // poles reach BUS_WIRE_Y, the tram pantograph its contact wire. Different
   // roof gear, so separate instanced meshes sharing the models.js material.
-  // Livery: trolleybuses are Bucharest green with a white stripe + the lit
-  // route display ("86") from the model; trams are white with a per-instance
-  // yellow / red stripe (yellow-white / red-white).
+  // Livery: trolleybuses are Bucharest green with a white stripe; trams are
+  // white with a per-instance yellow / red stripe (yellow-white / red-white).
+  // Both carry a lit route display showing the route's OWN ref (per-ref
+  // instanced planes below, via models.routeDisplay).
   // Geometries/materials belong to models.js — never push through makeInstanced().
   const trolMod = models.trolleybus();
   const tramMod = models.tram();
@@ -1550,14 +1627,21 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     'traffic-trolleybus-trims', true);
   const trolStripe = mkBusMesh(trolMod.stripe, trolMod.material, nTrol,
     'traffic-trolleybus-stripes', true);
-  const trolDisplay = mkBusMesh(trolMod.display.geometry, trolMod.display.material,
-    nTrol, 'traffic-trolleybus-displays', false);
   const tramPaint = mkBusMesh(tramMod.paint, tramMod.material, nTram,
     'traffic-trams', true);
   const tramTrim = mkBusMesh(tramMod.trim, tramMod.material, nTram,
     'traffic-trams-trims', true);
   const tramStripe = mkBusMesh(tramMod.stripe, tramMod.material, nTram,
     'traffic-trams-stripes', true);
+  // Route displays: one instanced plane per (mode, ref) showing that route's
+  // OWN number (models.routeDisplay caches geometry + material per text).
+  // Trams get one too: the display plane (y 2.60, z 9.06) fits the 18 m body.
+  const displayMeshes = new Map(); // mode:ref -> { mesh, next }
+  const dispTotal = new Map();
+  for (const b of buses) {
+    const key = b.route.mode + ':' + b.route.ref;
+    dispTotal.set(key, (dispTotal.get(key) || 0) + 1);
+  }
   {
     let ti = 0, mi = 0;
     for (const b of buses) {
@@ -1571,8 +1655,20 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         // Bucharest green body + white stripe: the stripe geometry is
         // already white, so no per-instance tint here
         b.mesh = trolPaint; b.trimMesh = trolTrim;
-        b.stripeMesh = trolStripe; b.displayMesh = trolDisplay; b.mi = ti++;
+        b.stripeMesh = trolStripe; b.mi = ti++;
       }
+      const key = b.route.mode + ':' + b.route.ref;
+      let d = displayMeshes.get(key);
+      if (!d) {
+        const rd = models.routeDisplay(b.route.ref || '86');
+        d = {
+          mesh: mkBusMesh(rd.geometry, rd.material, dispTotal.get(key),
+            'traffic-displays-' + key.replace(':', '-'), false),
+          next: 0,
+        };
+        displayMeshes.set(key, d);
+      }
+      b.displayMesh = d.mesh; b.displayI = d.next++;
     }
   }
   if (tramStripe.instanceColor) tramStripe.instanceColor.needsUpdate = true;
@@ -1775,7 +1871,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         b.mesh.setMatrixAt(b.mi, _m);
         b.trimMesh.setMatrixAt(b.mi, _m);
         if (b.stripeMesh) b.stripeMesh.setMatrixAt(b.mi, _m);
-        if (b.displayMesh) b.displayMesh.setMatrixAt(b.mi, _m);
+        if (b.displayMesh) b.displayMesh.setMatrixAt(b.displayI, _m);
         if (busHeadMesh) busHeadMesh.setMatrixAt(i, _m);
         if (busTailMesh) busTailMesh.setMatrixAt(i, _m);
         if (beamMesh) {
@@ -1816,9 +1912,9 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       _m.setPosition(px, pY, -py);
       b.mesh.setMatrixAt(b.mi, _m);
       b.trimMesh.setMatrixAt(b.mi, _m);
-      // stripe + display follow the body (trams have a stripe, no display)
+      // stripe + display follow the body (display shows the route's own ref)
       if (b.stripeMesh) b.stripeMesh.setMatrixAt(b.mi, _m);
-      if (b.displayMesh) b.displayMesh.setMatrixAt(b.mi, _m);
+      if (b.displayMesh) b.displayMesh.setMatrixAt(b.displayI, _m);
       if (busHeadMesh) busHeadMesh.setMatrixAt(i, _m);
       if (busTailMesh) busTailMesh.setMatrixAt(i, _m);
       if (beamMesh) {
@@ -1832,7 +1928,9 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     trolPaint.instanceMatrix.needsUpdate = true;
     trolTrim.instanceMatrix.needsUpdate = true;
     trolStripe.instanceMatrix.needsUpdate = true;
-    trolDisplay.instanceMatrix.needsUpdate = true;
+    for (const d of displayMeshes.values()) {
+      d.mesh.instanceMatrix.needsUpdate = true;
+    }
     tramPaint.instanceMatrix.needsUpdate = true;
     tramTrim.instanceMatrix.needsUpdate = true;
     tramStripe.instanceMatrix.needsUpdate = true;
@@ -1930,10 +2028,15 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       const sidePt = (off) => [cx + dy * off, -(cy - dx * off)];
       const poleL = sidePt(-offD), poleR = sidePt(offD);
       for (const [pp, ss] of [[poleL, -1], [poleR, 1]]) {
+        // pole base on the surface under it: pavement strip top when the
+        // road is paved (poles stand at w/2 + 0.9, inside the strip), else
+        // the area ribbon / ground
+        const baseY = nr && paveWOf.has(nr.road) ? roadY + PAVE_H
+          : surfaceYAt(pp[0], pp[1]);
         poleXs.push(pp[0]);
-        poleYs.push(roadY - 0.15);
+        poleYs.push(baseY);
         poleZs.push(pp[1]);
-        poleHs.push(topY - (roadY - 0.15));
+        poleHs.push(topY - baseY);
         // curved lamp arm over the carriageway, head towards the centre
         lampXs.push(pp[0]);
         lampYs.push(topY - 0.35);
@@ -2070,7 +2173,12 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         // keep junction mouths clear: no post inside another carriageway
         if (insideExtendedCarriageway(lx, ly, ri, dx, dy)) continue;
         if (nearCorridorLamp(lx, -ly)) continue;
-        spX.push(lx); spY.push(ribbonY[ri] - 0.1); spZ.push(-ly);
+        // post base on the surface under it: pavement strip top when the
+        // road has a strip (the post stands at w/2 + 1.3, inside it), else
+        // the area ribbon / ground
+        const postY = paveWOf.has(ri) ? ribbonY[ri] + PAVE_H
+          : surfaceYAt(lx, ly);
+        spX.push(lx); spY.push(postY); spZ.push(-ly);
         // arm (+Z local) points from the post towards the road centre
         spYaw.push(Math.atan2(-dy * off, -dx * off));
         // light pool centred over the carriageway (small bias towards the
@@ -2354,18 +2462,22 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         if (nearPoint(crossPts, tx, ty, 7 * 7)) continue; // keep crossings clear
         if (nearPoint(stopPts, tx, ty, 9 * 9)) continue;  // keep stops clear
         const species = rng() < 0.12 ? 2 : (rng() < 0.45 ? 1 : 0);
-        addTree(tx, 0.06, -ty, species, 0.8 + rng() * 0.5, tr.roadIdx);
+        // tree rows stand on the pavement strip of their own road
+        addTree(tx, tr.y + PAVE_H, -ty, species, 0.8 + rng() * 0.5, tr.roadIdx);
         placedSide++;
         nStreet++;
       }
     }
   }
 
-  // scatter in parks and woods (denser in wood)
-  const greenAreas = (data.areas || []).filter(
-    (a) => a && (a.cat === 'park' || a.cat === 'wood') &&
-      Array.isArray(a.ring) && a.ring.length >= 3);
-  for (const a of greenAreas) {
+  // scatter in parks and woods (denser in wood); keep the original
+  // data.areas index so the trees stand on the area's actual ribbon Y
+  const greenAreas = (data.areas || [])
+    .map((a, i) => ({ a, i }))
+    .filter((e) => e.a && (e.a.cat === 'park' || e.a.cat === 'wood') &&
+      Array.isArray(e.a.ring) && e.a.ring.length >= 3);
+  for (const ga of greenAreas) {
+    const a = ga.a;
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const p of a.ring) {
       if (p[0] < minX) minX = p[0];
@@ -2387,7 +2499,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       const species = a.cat === 'wood'
         ? (rng() < 0.5 ? 2 : (rng() < 0.5 ? 1 : 0))
         : (rng() < 0.15 ? 2 : (rng() < 0.5 ? 1 : 0));
-      addTree(x, 0.31, -y, species, 0.75 + rng() * 0.65);
+      addTree(x, areaYOf(ga.i), -y, species, 0.75 + rng() * 0.65);
       placed++;
       nPark++;
     }
@@ -2408,7 +2520,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     }
     return { ring, minX, minY, maxX, maxY };
   }
-  const greenBB = greenAreas.map((a) => areaBB(a.ring));
+  const greenBB = greenAreas.map((e) => areaBB(e.a.ring));
 
   // Building spatial hash: cell -> building indices whose padded bbox touches
   // the cell. The pad (>= the 4 m clearance used below) guarantees that a
@@ -2500,11 +2612,9 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       const x = t[0], y = t[1];
       if (insideExtendedCarriageway(x, y, -1)) continue;
       if (insideAnyBuilding(x, y)) continue;
-      let ty = 0.06; // ground / pavement level, like the street rows...
-      for (const g of greenBB) {
-        if (x >= g.minX && x <= g.maxX && y >= g.minY && y <= g.maxY &&
-            pointInRing(x, y, g.ring)) { ty = 0.31; break; } // ...in greens
-      }
+      // stand on the surface actually under the point: pavement strip of a
+      // paved road, the containing area's ribbon, or the ground plane
+      const ty = surfaceYAt(x, y);
       const species = rngVeg() < 0.15 ? 2 : (rngVeg() < 0.45 ? 1 : 0);
       addTree(x, ty, -y, species, 0.8 + rngVeg() * 0.6, -1);
       nOsm++;
@@ -2566,7 +2676,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         const jy = cands[i + 1] + (rngVeg() - 0.5) * 5;
         if (!spotOk(jx, jy)) continue; // jitter may clip a guard
         const species = rngVeg() < 0.12 ? 2 : (rngVeg() < 0.4 ? 1 : 0);
-        addTree(jx, 0.31, -jy, species, 0.85 + rngVeg() * 0.55, -1);
+        addTree(jx, surfaceYAt(jx, jy), -jy, species, 0.85 + rngVeg() * 0.55, -1);
         nCourt++;
       }
     }
@@ -2689,8 +2799,12 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   for (let i = 0; i < lotSpots.length; i++) {
     const o = lotSpots[i];
     const cm = carModels[o.style];
+    // stand on the surface under the spot: its parking area's ribbon (or the
+    // resolved surface for the road-side bays), same +0.02 bias as the
+    // street-parked cars
+    const oy = (o.areaIdx >= 0 ? areaYOf(o.areaIdx) : surfaceYAt(o.x, o.y)) + 0.02;
     _m.makeRotationY(o.yaw);
-    _m.setPosition(o.x, 0.32, -o.y);
+    _m.setPosition(o.x, oy, -o.y);
     cm.paintMesh.setMatrixAt(o.slot, _m);
     cm.trimMesh.setMatrixAt(o.slot, _m);
     _col.set(models.colors.cars[(rng() * models.colors.cars.length) | 0]);

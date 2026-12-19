@@ -612,6 +612,26 @@ export function createVegetation(THREE, opts = {}) {
         trunk: mk(trunkGeom, barkMat, 'veg-trunks-' + sp.key),
         trees: bySpecies[si],
       };
+      // trunks are static: upload their instance matrices ONCE here;
+      // refresh() only swaps crown LOD and never touches the trunk buffer
+      {
+        const tm = new THREE.Matrix4(), tq = new THREE.Quaternion(),
+          te = new THREE.Euler(), tp = new THREE.Vector3(),
+          ts = new THREE.Vector3();
+        const trees = bySpecies[si];
+        for (let i = 0; i < trees.length; i++) {
+          const rec = trees[i];
+          te.set(rec.tiltX, rec.rotY, rec.tiltZ);
+          tq.setFromEuler(te);
+          const sc = rec.height / rec.spec.h;
+          ts.set(sc, sc, sc);
+          tp.set(rec.x, rec.y, rec.z);
+          tm.compose(tp, tq, ts);
+          speciesState[si].trunk.setMatrixAt(i, tm);
+        }
+        speciesState[si].trunk.count = trees.length;
+        speciesState[si].trunk.instanceMatrix.needsUpdate = true;
+      }
     });
 
     // hedges: one merged mesh (leafy material: the dapple noise reads as
@@ -651,7 +671,13 @@ export function createVegetation(THREE, opts = {}) {
   const _e = new THREE.Euler();
   const _p = new THREE.Vector3();
   const _s = new THREE.Vector3();
-  let lastCamX = NaN, lastCamZ = NaN;
+  let lastCamX = NaN, lastCamY = NaN, lastCamZ = NaN;
+  // LOD refresh threshold (m², 3D): the crown LOD is rebuilt only after the
+  // camera has moved this far from the last anchor; the anchor snaps to the
+  // current position on every refresh, so sub-threshold drift never touches
+  // the GPU buffers (anchor-reset hysteresis). Camera Y is included, so
+  // zooming up/down alone no longer goes unnoticed.
+  const LOD_MOVE2 = 15 * 15;
 
   function refresh() {
     if (!group) return;
@@ -666,7 +692,6 @@ export function createVegetation(THREE, opts = {}) {
         _s.set(sc, sc, sc);
         _p.set(rec.x, rec.y, rec.z);
         _m.compose(_p, _q, _s);
-        st.trunk.setMatrixAt(i, _m);
 
         const col = night ? rec.colorNight : rec.color;
         if (lastCamX !== lastCamX) {
@@ -675,8 +700,10 @@ export function createVegetation(THREE, opts = {}) {
           st.near.setColorAt(nNear, col);
           nNear++;
         } else {
-          const dx = rec.x - lastCamX, dz = rec.z - lastCamZ;
-          if (dx * dx + dz * dz < lodDist2) {
+          // LOD distance from the camera, 3D: includes camera Y
+          const dx = rec.x - lastCamX, dy = rec.y - lastCamY,
+            dz = rec.z - lastCamZ;
+          if (dx * dx + dy * dy + dz * dz < lodDist2) {
             st.near.setMatrixAt(nNear, _m);
             st.near.setColorAt(nNear, col);
             nNear++;
@@ -689,10 +716,8 @@ export function createVegetation(THREE, opts = {}) {
       }
       st.near.count = nNear;
       st.far.count = nFar;
-      st.trunk.count = trees.length;
       st.near.instanceMatrix.needsUpdate = true;
       st.far.instanceMatrix.needsUpdate = true;
-      st.trunk.instanceMatrix.needsUpdate = true;
       if (st.near.instanceColor) st.near.instanceColor.needsUpdate = true;
       if (st.far.instanceColor) st.far.instanceColor.needsUpdate = true;
     }
@@ -702,10 +727,14 @@ export function createVegetation(THREE, opts = {}) {
     U.uTime.value = elapsed || 0;
     U.uWind.value = windStrength;
     if (camera && group) {
-      const cx = camera.position.x, cz = camera.position.z;
-      const dx = cx - lastCamX, dz = cz - lastCamZ;
-      if (lastCamX !== lastCamX || dx * dx + dz * dz > 4) {
-        lastCamX = cx; lastCamZ = cz;
+      const cx = camera.position.x, cy = camera.position.y,
+        cz = camera.position.z;
+      const dx = cx - lastCamX, dy = cy - lastCamY, dz = cz - lastCamZ;
+      // ~15 m 3D move threshold with anchor-reset hysteresis: the anchor
+      // snaps to the current camera position, so the next refresh needs
+      // another full threshold of movement
+      if (lastCamX !== lastCamX || dx * dx + dy * dy + dz * dz > LOD_MOVE2) {
+        lastCamX = cx; lastCamY = cy; lastCamZ = cz;
         refresh();
       }
     }
