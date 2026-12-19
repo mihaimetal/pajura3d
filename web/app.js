@@ -12,6 +12,7 @@ import { SSAOPass } from 'three/addons/postprocessing/SSAOPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { createTraffic } from './traffic.js';
 import { buildDetailedBuildings } from './detail.js';
+import { buildBlockFacades, isBlockOfFlats } from './facades.js';
 import { createSurfaces } from './textures.js';
 
 window.__pajBooted = true;
@@ -47,6 +48,8 @@ let surfaceMeshes = [];       // mesh-uri cu material zi/noapte comutabil {mesh,
 let roadYArr = [];            // cota benzii de rulare, după indexul din scene.json
 let detail = null;            // modulul de clădiri detaliate {group, pick, dispose}
 let detailMeshes = [];        // mesh-urile din detail.group, în pickables
+let facades = null;           // modulul de fațade de blocuri {group, pick, dispose}
+let facadeMeshes = [];        // mesh-urile din facades.group, în pickables
 let nightMode = false;        // mod zi/noapte (comutatorul „Noapte")
 let hemiLight = null, sunLight = null, fillLight = null;
 let surfaces = null;          // texturi/materiale procedurale (textures.js)
@@ -569,14 +572,39 @@ async function addBuildings() {
     detail.dispose();
     detail = null;
   }
+  if (facades) {
+    for (const m of facadeMeshes) {
+      const fi = pickables.indexOf(m);
+      if (fi >= 0) pickables.splice(fi, 1);
+    }
+    facadeMeshes = [];
+    scene.remove(facades.group);
+    facades.dispose();
+    facades = null;
+  }
 
-  detail = buildDetailedBuildings(THREE, list, { night: nightMode });
+  // blocurile de locuințe se desenează cu fațadele din facades.js; detail.js le
+  // sară (opts.skip), ca cele două module să nu se suprapună pe aceiași pereți
+  detail = buildDetailedBuildings(THREE, list, { night: nightMode, skip: isBlockOfFlats });
   scene.add(detail.group);
   for (const m of detail.group.children) {
     m.userData.isDetail = true;
     m.castShadow = true;
     m.receiveShadow = true;
     detailMeshes.push(m);
+    pickables.push(m);
+  }
+
+  // fațadele primesc array-ul COMPLET (indexurile rămân aliniate cu list, ca
+  // la detail.js); mesh-urile lor intră în pickables pentru click/hover
+  facades = buildBlockFacades(THREE, list, { night: nightMode });
+  scene.add(facades.group);
+  for (const m of facades.group.children) {
+    if (!m.isMesh) continue;
+    m.userData.isFacade = true;
+    m.castShadow = true;
+    m.receiveShadow = true;
+    facadeMeshes.push(m);
     pickables.push(m);
   }
   computeBldRanges();
@@ -790,7 +818,9 @@ function addStopPads() {
     g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array([
       0, 0, L, 0, L, W, 0, W,
     ]), 2));
-    g.setIndex([0, 1, 2, 0, 2, 3]);
+    // încununarea inversă (0,2,1 / 0,3,2) ca fața frontală să privească în sus:
+    // materialul e DoubleSide, iar cu fața în jos pavelele se randau negru
+    g.setIndex([0, 2, 1, 0, 3, 2]);
     geoms.push(g);
   }
   if (!geoms.length) return;
@@ -800,6 +830,12 @@ function addStopPads() {
   mesh.name = 'stop-pads';
   mesh.receiveShadow = true;
   addSurfaceMesh(mesh, 'stopPad');
+  // texelul texturii de asfalt a pavellor e deja închis (~#333); înmulțit cu
+  // griul materialului din textures.js (în spațiu liniar) ieșea aproape negru
+  // după tonemapping (o gaură în bandă). Cu alb, pavelele se citesc drept
+  // asfalt închis, ușor mai întunecat decât carosabilul.
+  const padDay = surfaces.mats.stopPad && surfaces.mats.stopPad.day;
+  if (padDay) padDay.color.set('#ffffff');
 }
 
 // Conturul cartierului ca linie „fat" (Line2), cu lățime în pixeli: rămâne
@@ -1045,6 +1081,11 @@ function pickAt(cx, cy) {
     if (!h.face) continue;
     if (detail && o.userData && o.userData.isDetail) {
       const idx = detail.pick(h);
+      if (idx >= 0) return { kind: 'building', idx };
+      continue;
+    }
+    if (facades && o.userData && o.userData.isFacade) {
+      const idx = facades.pick(h);
       if (idx >= 0) return { kind: 'building', idx };
       continue;
     }
@@ -1563,6 +1604,53 @@ function applyDriduView() {
   console.log('[paj] dridu view: de la nord-est spre intersecția Dridu/Pajurei și bucla 86');
 }
 
+// vedere la nivelul străzii pe Strada Pajurei, lângă nr. 24 (hash #pajurei24):
+// camera pe axul benzii de rulare, la înălțimea ochilor unui pieton, privind
+// spre est de-a lungul străzii (comparație cu fotografia Street View din
+// .shots/ref/real-pajurei-24.png: drumul drept în față, copaci + gard viu +
+// trotuar în stânga, pavilion comercial cu mașini parcate și un bloc înalt
+// în dreapta). Direcția străzii se citește din sceneData.roads (segmentul lui
+// Strada Pajurei cel mai apropiat de punctul de referință), nu se ghicește.
+function applyPajurei24View() {
+  const P = [330, 272]; // coordonate de scenă: x est, y nord (nr. 24)
+  // segmentul de drum cu numele de Pajurei cel mai apropiat de punct
+  let best = null, bestD = Infinity;
+  for (const r of (sceneData.roads || [])) {
+    if (!/pajurei/i.test(r.name || '')) continue;
+    const pts = r.pts || [];
+    for (let i = 1; i < pts.length; i++) {
+      const ax = pts[i - 1][0], ay = pts[i - 1][1];
+      const dx = pts[i][0] - ax, dy = pts[i][1] - ay;
+      const L2 = dx * dx + dy * dy;
+      let t = L2 > 1e-12 ? ((P[0] - ax) * dx + (P[1] - ay) * dy) / L2 : 0;
+      t = Math.max(0, Math.min(1, t));
+      const qx = ax + dx * t - P[0], qy = ay + dy * t - P[1];
+      const d2 = qx * qx + qy * qy;
+      if (d2 < bestD) {
+        bestD = d2;
+        best = [ax + dx * t, ay + dy * t, dx, dy];
+      }
+    }
+  }
+  if (!best) return;
+  const [qx, qy, sdx, sdy] = best;
+  let dx = sdx, dy = sdy;
+  const L = Math.hypot(dx, dy) || 1;
+  dx /= L; dy /= L;
+  if (dx < 0) { dx = -dx; dy = -dy; } // privirea spre est (x crește)
+  // world: X = x, Z = -y; camera pe axul benzii, la înălțimea ochilor;
+  // ținta la ~60 m în fața, pe axul străzii. FOV vertical mai larg decât
+  // restul vedelor (62°), ca cadrul să semene cu panorama Street View.
+  camera.fov = 62;
+  camera.updateProjectionMatrix();
+  camera.position.set(qx, 2.5, -qy);
+  controls.target.set(qx + dx * 60, 2, -(qy + dy * 60));
+  camera.lookAt(controls.target);
+  controls.update();
+  console.log('[paj] pajurei24 view: pe axul Strada Pajurei la (' + qx.toFixed(1) + ', ' +
+    qy.toFixed(1) + '), privire spre est (' + dx.toFixed(2) + ', ' + dy.toFixed(2) + ')');
+}
+
 // vedere la stradă pe o stradă rezidențială cu blocuri (hash #streetres):
 // alegem strada rezidențială cu cele mai multe blocuri aproape, apropiată
 // de centrul cartierului
@@ -1761,8 +1849,9 @@ async function buildWorld() {
   // #street (vedere la stradă pe traseul 86), #street86 (vedere la stradă
   // undeva pe traseul 86), #streetres (vedere la stradă pe o stradă
   // rezidențială cu blocuri), #dridu (vedere la stradă spre terminusul
-  // Dridu/Pajurei), combinații gen #street,night pentru testat noaptea
-  // la nivelul străzii
+  // Dridu/Pajurei), #pajurei24 (vedere de-a lungul Strada Pajurei, lângă
+  // nr. 24, pentru comparația cu fotografia Street View), combinații gen
+  // #street,night pentru testat noaptea la nivelul străzii
   const hashes = (location.hash || '').replace(/^#/, '').split(',');
   nightMode = hashes.includes('night');
 
@@ -1800,6 +1889,7 @@ async function buildWorld() {
   if (hashes.includes('street86')) applyRouteView('86');
   if (hashes.includes('streetres')) applyResidentialView();
   if (hashes.includes('dridu')) applyDriduView();
+  if (hashes.includes('pajurei24')) applyPajurei24View();
   setupPointerHandlers();
 
   setProgress(1, 'Aproape gata…');
