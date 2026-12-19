@@ -65,6 +65,8 @@ let composer = null, ssaoPass = null, usePost = false;
 let perfN = 0, perfLast = 0, perfWin = [], perfChecked = false;
 let envDay = null, envNight = null;
 let traffic = null;          // street life module (mașini, pietoni, troleibuze…)
+let trafficOn = true;        // vizibilitatea traficul (traffic.js pornește vizibil)
+let shadowLastAt = 0;        // performance.now() al ultimei cereri de redesenare a mapei de umbre
 let boundaryMat = null;    // LineMaterial al conturului (rezoluția se ține de mărimea canvasului)
 let pickables = [];
 let bldRanges = [];        // index clădire -> [{mesh, start, count}] (segmente pt. highlight)
@@ -414,10 +416,10 @@ function setupThree() {
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.0;
   renderer.shadowMap.enabled = true;
-  // VSM în loc de PCF: mapele de umbre PCF eșuează pe GL software (SwiftShader /
-  // --disable-gpu) pentru că mostrează depth-texture; VSM codifică adâncimea într-o
-  // textură de culoare și funcționează peste tot, cu muchii moi (blur).
-  renderer.shadowMap.type = THREE.VSMShadowMap;
+  // autoUpdate=false: mapa de umbre 2048² nu mai e redesenată în fiecare cadru
+  // (chiar și cu soare nemișcat). updateSunShadow() cere needsUpdate când se
+  // schimbă soarele/fracțiunea, iar cât timp traficul se mișcă la ~0,25 s.
+  renderer.shadowMap.autoUpdate = false;
   canvasEl = renderer.domElement;
   sceneEl.appendChild(canvasEl);
 
@@ -468,6 +470,14 @@ function setupThree() {
       : gl2.getParameter(gl2.RENDERER)) || '');
     softGL = /swiftshader|llvmpipe|softpipe|software|basic render/i.test(rname);
   } catch (e) { /* nedetectabil -> păstrăm SSAO conform celorlalte reguli */ }
+  // Tipul mapei de umbre: VSM doar pe GL software (SwiftShader/llvmpipe), unde
+  // mapele PCF eșuează pentru că mostrează depth-texture; VSM codifică adâncimea
+  // într-o textură de culoare și funcționează peste tot. Pe GPU-uri reale și
+  // telefoane (fără suport garantat de linear-filtering la float/half-float
+  // targets) rămâne PCFSoft, ca să nu apară umbri rupte sau intermitente.
+  renderer.shadowMap.type = softGL
+    ? THREE.VSMShadowMap
+    : THREE.PCFSoftShadowMap;
   usePost = !uaMobile && !smallTouch && !softGL && !hashStr.includes('nossao');
   console.log('[paj] SSAO', usePost ? 'on' : 'off',
     uaMobile ? '(mobile)' : smallTouch ? '(touch-small)' : softGL ? '(software GL)' : hashStr.includes('nossao') ? '(#nossao)' : '');
@@ -623,7 +633,9 @@ async function addBuildings() {
   scene.add(detail.group);
   for (const m of detail.group.children) {
     m.userData.isDetail = true;
-    m.castShadow = true;
+    // sticlă (bld-glass): ferestrele lipite de pereți nu trebuie să arunce
+    // umbră pe acești pereți; skip-ul economisește și din randarea mapei
+    m.castShadow = m.name !== 'bld-glass';
     m.receiveShadow = true;
     detailMeshes.push(m);
     pickables.push(m);
@@ -644,6 +656,9 @@ async function addBuildings() {
   computeBldRanges();
   // mesh-urile noi nu au culorile de highlight încă apply-uiate
   hlBld = null;
+  // reconstrucția (la pornire și la comutatorul Noapte) schimbă aruncătorii
+  // de umbră: cere un redraw al mapei (autoUpdate=false)
+  if (renderer) renderer.shadowMap.needsUpdate = true;
 }
 
 // Segmentele de vârfuri (pe mesh-urile detaliate) care aparțin fiecărei
@@ -655,6 +670,11 @@ function computeBldRanges() {
   for (const m of detailMeshes) {
     const attr = m.geometry.attributes.aBuilding;
     if (!attr || !m.geometry.attributes.color) continue;
+    // materialele fără vertexColors (bld-glass, bld-lit, tablele) nu se văd
+    // highlight-ul pe vârfuri: le sărim ca să nu copiescul culorilor și ca să
+    // nu redesenăm buffer-e de culori pe GPU fără folos
+    const mat = Array.isArray(m.material) ? m.material[0] : m.material;
+    if (!mat || !mat.vertexColors) continue;
     bldBaseColors.set(m, m.geometry.attributes.color.array.slice());
     const arr = attr.array;
     const n = attr.count;
@@ -959,6 +979,9 @@ const _shadowF = new THREE.Vector3();
 const _shadowR = new THREE.Vector3();
 const _shadowU = new THREE.Vector3();
 const _WORLD_UP = new THREE.Vector3(0, 1, 0);
+// poziția soarelă din ultimul redesen al mapei de umbre; sentinelul (Inf)
+// garantează un needsUpdate la primul cadru
+const _shadowPrevPos = new THREE.Vector3(Infinity, Infinity, Infinity);
 
 function updateSunShadow() {
   if (!sunLight.castShadow) return;
@@ -984,6 +1007,14 @@ function updateSunShadow() {
     c.left = -half; c.right = half; c.top = half; c.bottom = -half;
     c.near = 1; c.far = 6000;
     c.updateProjectionMatrix();
+    renderer.shadowMap.needsUpdate = true;
+  }
+  // autoUpdate=false: dacă soarele și fracțiunea nu se schimbă, mapa rămâne
+  // valabilă; când se mișcă privirea, poziția nouă a soarelă (după snap-ul pe
+  // texeli) cere redesenare doar dacă s-a schimbat efectiv
+  if (_shadowPrevPos.distanceToSquared(sunLight.position) > 1e-8) {
+    _shadowPrevPos.copy(sunLight.position);
+    renderer.shadowMap.needsUpdate = true;
   }
 }
 
@@ -1455,8 +1486,10 @@ function tick() {
       const avg = perfWin.reduce((a, b) => a + b, 0) / perfWin.length;
       if (avg > 18.5) {
         usePost = false;
-        composer = null;
-        ssaoPass = null;
+        // eliberăm țintele GPU ale post-procesării înainte de a le dezlege:
+        // altfel rămân în memorie render targets + depth buffers fullscreen
+        if (ssaoPass) { ssaoPass.dispose(); ssaoPass = null; }
+        if (composer) { composer.dispose(); composer = null; }
         console.log('[paj] SSAO off (adaptive: avg ' + avg.toFixed(1) +
           ' ms/frame cu post-procesare)');
       }
@@ -1466,6 +1499,16 @@ function tick() {
   if (traffic) traffic.update(dt, clock.elapsedTime);
   if (traffic && traffic.veg) traffic.veg.update(clock.elapsedTime, camera);
   updateSunShadow();
+  // umbra mașinilor care se mișcă: cât timp traficul e vizibil, redraw-ul
+  // mapei de umbre se cere la ~0,25 s (autoUpdate=false; schimbările de
+  // soare/fracțiune sunt acoperite de updateSunShadow)
+  if (trafficOn && traffic) {
+    const nowMs = performance.now();
+    if (nowMs - shadowLastAt > 250) {
+      renderer.shadowMap.needsUpdate = true;
+      shadowLastAt = nowMs;
+    }
+  }
   if (composer) composer.render();
   else renderer.render(scene, camera);
 }
@@ -1804,7 +1847,11 @@ function wireStaticUi() {
       if (!traffic) return;
       const on = trafficBtn.getAttribute('aria-pressed') !== 'true';
       traffic.setVisible(on);
+      trafficOn = on;
       trafficBtn.setAttribute('aria-pressed', String(on));
+      // comutarea traficului schimbă aruncătorii de umbră: cere un redraw
+      // al mapei (autoUpdate=false)
+      renderer.shadowMap.needsUpdate = true;
     });
   }
 
@@ -1825,11 +1872,15 @@ function wireStaticUi() {
     helpBtn.setAttribute('aria-expanded', String(opening));
   });
 
-  infoClose.addEventListener('click', () => {
-    selected = null;
-    hoverPick = null;
-    applyPick();
-  });
+  // nu ne bazăm pe globalul implicit window.infoClose (fragil la shadowing)
+  const infoCloseBtn = $('infoClose');
+  if (infoCloseBtn) {
+    infoCloseBtn.addEventListener('click', () => {
+      selected = null;
+      hoverPick = null;
+      applyPick();
+    });
+  }
 
   searchInput.addEventListener('input', () => {
     const q = searchInput.value.trim();
@@ -1961,12 +2012,25 @@ async function buildWorld() {
   const simTok = hashes.find((h) => h.indexOf('sim=') === 0);
   if (simTok && traffic) {
     const simSec = Math.min(900, parseFloat(simTok.slice(4)) || 0);
-    const step = 1 / 30;
+    // sim <= 60 s: pași exacți de 30 Hz, rezultat identic cu varianta veche.
+    // Peste 60 s folosim pași grosieri de 10 Hz (traffic.update limitează oricum
+    // dt la 0,1 s, deci mișcarea rămâne coerentă) cu un prag de iterații: fără
+    // el, un hash cu sim mare rulează mii de update-uri complete înainte de
+    // primul cadru și îngheață fila.
+    const FINE = 1 / 30, COARSE = 0.1, COARSE_MAX = 600;
     let tSim = 0;
-    while (tSim < simSec) {
-      traffic.update(step, tSim);
+    const fineUntil = Math.min(simSec, 60);
+    while (tSim < fineUntil) {
+      traffic.update(FINE, tSim);
       if (traffic && traffic.veg) traffic.veg.update(tSim, camera);
-      tSim += step;
+      tSim += FINE;
+    }
+    let coarse = 0;
+    while (tSim < simSec && coarse < COARSE_MAX) {
+      traffic.update(COARSE, tSim);
+      if (traffic && traffic.veg) traffic.veg.update(tSim, camera);
+      tSim += COARSE;
+      coarse++;
     }
   }
 

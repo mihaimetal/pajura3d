@@ -231,11 +231,14 @@ export function buildDetailedBuildings(THREE, buildings, opts = {}) {
     const bx = cx + dx * hw - nx * hd, bz = cz + dz * hw - nz * hd;
     const cxx = cx + dx * hw + nx * hd, czz = cz + dz * hw + nz * hd;
     const dxx = cx - dx * hw + nx * hd, dzz = cz - dz * hw + nz * hd;
-    // laterale
-    quad(bk, [ax, y0, az], [bx, y0, bz], [bx, y1, bz], [ax, y1, az], [-nx, 0, -nz], col, bi); // -n
-    quad(bk, [bx, y0, bz], [cxx, y0, czz], [cxx, y1, czz], [bx, y1, bz], [nx, 0, nz], col, bi); // +n
-    quad(bk, [cxx, y0, czz], [dxx, y0, dzz], [dxx, y1, dzz], [cxx, y1, czz], [dx, 0, dz], col, bi); // +d
-    quad(bk, [dxx, y0, dzz], [ax, y0, az], [ax, y1, az], [dxx, y1, dzz], [-dx, 0, -dz], col, bi); // -d
+    // laterale — ordinea vârfurilor înfășoară spre exterior (ca în facades.js):
+    // cu material DoubleSide, fața privită din exterior trebuie să fie frontală,
+    // altfel shaderul inversează normala și fața iese întunecată. Normalele corespund
+    // feței: muchia B→C e lateralul +d, muchia C→D e fața +n.
+    quad(bk, [bx, y0, bz], [ax, y0, az], [ax, y1, az], [bx, y1, bz], [-nx, 0, -nz], col, bi); // -n
+    quad(bk, [dxx, y0, dzz], [cxx, y0, czz], [cxx, y1, czz], [dxx, y1, dzz], [nx, 0, nz], col, bi); // +n
+    quad(bk, [cxx, y0, czz], [bx, y0, bz], [bx, y1, bz], [cxx, y1, czz], [dx, 0, dz], col, bi); // +d
+    quad(bk, [ax, y0, az], [dxx, y0, dzz], [dxx, y1, dzz], [ax, y1, az], [-dx, 0, -dz], col, bi); // -d
     // capete
     triUp(bk, [ax, y1, az], [bx, y1, bz], [cxx, y1, czz], col, bi);
     triUp(bk, [ax, y1, az], [cxx, y1, czz], [dxx, y1, dzz], col, bi);
@@ -1008,7 +1011,11 @@ export function buildDetailedBuildings(THREE, buildings, opts = {}) {
       const corner = seed % 4;
       const tw = 5.2;
       const tx0 = (corner === 0 || corner === 3) ? bbox.minX : bbox.maxX - tw;
-      const tz0 = (corner === 0 || corner === 1) ? -bbox.maxY : -bbox.minY + tw;
+      // colțurile 2/3 sunt la Sud: în lume Z = -y, deci marginea de sud a
+      // conturului e la Z = -bbox.minY; turnul [tz0, tz0+tw] trebuie să înceapă
+      // cu tw mai devreme ca să stea în interiorul conturului (nu complet în
+      // afara lui, la sud)
+      const tz0 = (corner === 0 || corner === 1) ? -bbox.maxY : -bbox.minY - tw;
       const towerH = y1 + 7 + 7 * h2(seed, 31);
       _c2.copy(wallColRaw).multiplyScalar(0.98);
       axisBox(bWall, tx0, y0, tz0, tx0 + tw, towerH, tz0 + tw, _c2, i);
