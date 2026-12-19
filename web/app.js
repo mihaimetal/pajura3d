@@ -11,6 +11,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { SSAOPass } from 'three/addons/postprocessing/SSAOPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { createTraffic } from './traffic.js';
+import { createWalkMode } from './walk.js';
 import { buildDetailedBuildings } from './detail.js';
 import { buildBlockFacades, isBlockOfFlats } from './facades.js';
 import { createSurfaces } from './textures.js';
@@ -66,6 +67,8 @@ let perfN = 0, perfLast = 0, perfWin = [], perfChecked = false;
 let envDay = null, envNight = null;
 let traffic = null;          // street life module (mașini, pietoni, troleibuze…)
 let trafficOn = true;        // vizibilitatea traficul (traffic.js pornește vizibil)
+let walk = null;             // mod pieton: avatar third-person (walk.js), null până la construirea scenei
+let walkActive = false;      // mod pieton activ (camera fly e dezactivată între timp)
 let shadowLastAt = 0;        // performance.now() al ultimei cereri de redesenare a mapei de umbre
 let boundaryMat = null;    // LineMaterial al conturului (rezoluția se ține de mărimea canvasului)
 let pickables = [];
@@ -1448,18 +1451,26 @@ function clampTarget() {
 
 function tick() {
   const dt = Math.min(clock.getDelta(), 0.05);
-  if (flight) {
-    flight.t += dt / flight.dur;
-    const k = easeInOutCubic(Math.min(flight.t, 1));
-    camera.position.lerpVectors(flight.p0, flight.p1, k);
-    controls.target.lerpVectors(flight.t0, flight.t1, k);
-    if (flight.t >= 1) flight = null;
+  if (walkActive && walk) {
+    // mod pieton: avatarul și camera sunt conduse de walk.js; OrbitControls
+    // e oprit, dar ținta umbrelor rămâne lipită de avatar
+    walk.update(dt, clock.elapsedTime);
+    const p = walk.getAvatarPos();
+    controls.target.set(p.x, p.y + 1.2, p.z);
+  } else {
+    if (flight) {
+      flight.t += dt / flight.dur;
+      const k = easeInOutCubic(Math.min(flight.t, 1));
+      camera.position.lerpVectors(flight.p0, flight.p1, k);
+      controls.target.lerpVectors(flight.t0, flight.t1, k);
+      if (flight.t >= 1) flight = null;
+    }
+    controls.update();
+    if (!flight) clampTarget();
   }
-  controls.update();
-  if (!flight) clampTarget();
   updateCompass();
 
-  if (pointerDirty && !dragging) {
+  if (pointerDirty && !dragging && !walkActive) {
     pointerDirty = false;
     const now = performance.now();
     if (now - lastPickAt > 40) {
@@ -1803,6 +1814,7 @@ function setupPointerHandlers() {
 
   canvasEl.addEventListener('pointerup', (e) => {
     if (!downInfo) return;
+    if (walkActive) { downInfo = null; return; } // în mod pieton, atingerile pe canvas rotesc camera
     const moved = Math.hypot(e.clientX - downInfo.x, e.clientY - downInfo.y);
     const held = performance.now() - downInfo.t;
     const type = downInfo.type;
@@ -1833,12 +1845,68 @@ function setupPointerHandlers() {
   canvasEl.addEventListener('wheel', () => { flight = null; }, { passive: true });
 }
 
+// ------------------------------------------------------------------ mod pieton
+
+// Comută între camera liberă (OrbitControls) și mod pieton (avatar third-person
+// din walk.js). La întoarcerea în camera liberă, privirea zboară lângă avatar,
+// pe direcția dinspre care se uite camera din mod pieton.
+function setWalkMode(on) {
+  if (!walk || walkActive === !!on) return;
+  walkActive = !!on;
+
+  const btn = $('modeBtn');
+  if (btn) {
+    const label = walkActive ? 'Mod pieton' : 'Cameră liberă';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    btn.setAttribute('aria-pressed', String(walkActive));
+    const cam = $('modeIconCam');
+    const ped = $('modeIconWalk');
+    if (cam) cam.style.display = walkActive ? 'none' : '';
+    if (ped) ped.style.display = walkActive ? '' : 'none';
+  }
+
+  walk.setActive(walkActive);
+  controls.enabled = !walkActive;
+  flight = null;
+  dragging = false;
+
+  if (walkActive) {
+    // selecția de la camera liberă nu mai are locul ei aici (și pe telefon
+    // cardul acoperă joystick-ul)
+    selected = null;
+    hoverPick = null;
+    infoCard.hidden = true;
+  } else {
+    // camera fly revine lângă avatar: ținta = avatarul, camera la ~55 m
+    // orizontal și ~40 m deasupra, pe direcția curentă a privirii
+    const p = walk.getAvatarPos();
+    controls.target.set(p.x, p.y + 1.2, p.z);
+    const d = camera.position.clone().sub(controls.target);
+    d.y = 0;
+    if (d.lengthSq() < 1e-4) d.set(0, 0, 1);
+    d.normalize();
+    camera.position.copy(controls.target).addScaledVector(d, 55);
+    camera.position.y = controls.target.y + 40;
+    camera.lookAt(controls.target);
+    controls.update();
+  }
+  updateCursor();
+  renderer.shadowMap.needsUpdate = true;
+}
+
 function wireStaticUi() {
   $('retryBtn').addEventListener('click', () => location.reload());
 
   // busola de jos (click -> privirea spre nord) și eticheta cu coordonate
   setupCompass();
   setupCoordLabel();
+
+  // comutator mod vizualizare: cameră liberă <-> mod pieton (walk.js)
+  const modeBtn = $('modeBtn');
+  if (modeBtn) {
+    modeBtn.addEventListener('click', () => setWalkMode(!walkActive));
+  }
 
   // comutator „Trafic" (mașini, pietoni, troleibuze/tramvai, fire, opreliște, zebra)
   const trafficBtn = $('trafficBtn');
@@ -1959,7 +2027,8 @@ async function buildWorld() {
   // undeva pe traseul 86), #streetres (vedere la stradă pe o stradă
   // rezidențială cu blocuri), #dridu (vedere la stradă spre terminusul
   // Dridu/Pajurei), #pajurei24 (vedere de-a lungul Strada Pajurei, lângă
-  // nr. 24, pentru comparația cu fotografia Street View), combinații gen
+  // nr. 24, pentru comparația cu fotografia Street View), #walk (mod pieton:
+  // avatar third-person pe trotuarul de la terminusul 86), combinații gen
   // #street,night pentru testat noaptea la nivelul străzii
   const hashes = (location.hash || '').replace(/^#/, '').split(',');
   nightMode = hashes.includes('night');
@@ -1981,6 +2050,19 @@ async function buildWorld() {
   await yieldStep();
   traffic = createTraffic(THREE, scene, sceneData, { night: nightMode });
 
+  // mod pieton (walk.js): avatar third-person pe trotuarul de la terminusul 86.
+  // roadYArr e deja completat de addRoads(); limits = world bounds pentru clamp.
+  walk = createWalkMode({
+    THREE,
+    scene,
+    camera,
+    canvas: canvasEl,
+    container: sceneEl.parentElement || document.body,
+    sceneData,
+    roadYAt: (i) => roadYArr[i] || ROAD_BASE_Y,
+    bounds: { minX: world.minX, maxX: world.maxX, minZ: world.minZ, maxZ: world.maxZ },
+  });
+
   setProgress(0.85, 'Se adaugă spațiile verzi…');
   await yieldStep();
   addAreas();
@@ -1999,6 +2081,8 @@ async function buildWorld() {
   if (hashes.includes('streetres')) applyResidentialView();
   if (hashes.includes('dridu')) applyDriduView();
   if (hashes.includes('pajurei24')) applyPajurei24View();
+  // #walk:_mod pieton de la început (după vederile de mai sus, ca să aibă ultimul cuvânt)
+  if (hashes.includes('walk')) setWalkMode(true);
   setupPointerHandlers();
 
   setProgress(1, 'Aproape gata…');
@@ -2049,6 +2133,8 @@ async function buildWorld() {
     get usePost() { return usePost; },
     get sceneData() { return sceneData; },
     get traffic() { return traffic; },
+    get walk() { return walk; },
+    get walkActive() { return walkActive; },
     project(x, y, z) {
       const v = new THREE.Vector3(x, y, z).project(camera);
       return [+v.x.toFixed(3), +v.y.toFixed(3)];
