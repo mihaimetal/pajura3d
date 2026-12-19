@@ -1,0 +1,828 @@
+// web/models.js — detailed low-poly procedural vehicles and people.
+//
+// How traffic.js should use this module (summary — the real wiring comes in a
+// later task):
+//
+//   import { createModels } from './models.js';
+//   const models = createModels(THREE);
+//
+//   // 1. One InstancedMesh pair per model, SHARING the same instanceMatrix:
+//   //    - `paint` -> geometry tinted per instance (white vertex colors; the
+//   //                colour comes from setColorAt(i, col));
+//   //    - `trim`  -> fixed-colour parts (glass, tyres, lights, bumpers, …),
+//   //                used WITHOUT setColorAt.
+//   //    Both share one material (vertexColors). Only the paint mesh gets
+//   //    instanceColor. Note: instanceColor multiplies every vertex colour of
+//   //    the mesh, so dark trim baked into `paint` would get tinted too —
+//   //    that is why fixed-colour parts live in `trim`.
+//   const v = models.car('sedan');  // 'hatchback'|'sedan'|'estate'|'suv'|'van'|'taxi'
+//   const paintMesh = new THREE.InstancedMesh(v.paint, v.material, n);
+//   const trimMesh  = new THREE.InstancedMesh(v.trim,  v.material, n);
+//   // setMatrixAt on BOTH with the same matrix; setColorAt only on paintMesh.
+//
+//   // 2. LOD: v.paint/v.trim = near detail; v.lodPaint/v.lodTrim = cheap far
+//   //    version. Keep two InstancedMesh pairs and move instances between them
+//   //    by distance (~140 m), or just use the lod pair where things are far.
+//
+//   // 3. Night lights: v.head / v.tail are anchor geometries baked at the
+//   //    head/tail-light positions; instance them with models.materials.lampHead
+//   //    / lampTail (MeshBasicMaterial, toneMapped:false) using the SAME matrices
+//   //    as the vehicle, and show them only at night (mesh.visible = night),
+//   //    like traffic.js does with its car head/tail light bars.
+//
+//   // 4. Public transport: models.bus() / models.trolleybus() / models.tram()
+//   //    — 18 m articulated bodies (2 sections + bellows), window bands, doors,
+//   //    lit route display. `stripe` = per-instance coloured livery stripe
+//   //    (white geometry, tint with setColorAt — trolleybus style); `display` =
+//   //    { geometry, material } route-number sign for the front (canvas texture,
+//   //    MeshBasicMaterial). Trolleybuses carry two poles reaching y = 5.5
+//   //    (= BUS_WIRE_Y in traffic.js); trams carry a pantograph (shoe ~5.48).
+//
+//   // 5. People: models.person() -> { body, head, bag }, each { geometry,
+//   //    material }, for three InstancedMeshes sharing the same matrices
+//   //    (bag on a subset only). The walk cycle runs in the VERTEX SHADER (no
+//   //    skeleton): per-instance attributes aPhase (rad), aFreq (step rad/s),
+//   //    aMove (0 = stand, 1 = walk), aScale (height factor). Call
+//   //    P.fill(count, fn) ONCE to create those InstancedBufferAttributes on
+//   //    body+head (fn(i, rec) sets rec.phase/freq/move/scale; rec defaults
+//   //    phase 0, freq 6.2, move 1, scale 1). Then per frame:
+//   //    models.update(elapsedTime) syncs the shared uTime uniform.
+//   //    Colours: setColorAt on body = shirt, head = skin, bag = bag colour.
+//   //    Shadows: leave castShadow as-is (a static T-pose shadow at city scale
+//   //    is invisible), or set mesh.customDepthMaterial = P.depthMaterial for
+//   //    an animated shadow.
+//
+// Conventions (same as traffic.js / app.js): metres, Y up, vehicles face +Z,
+// origin on the ground under the centre of the vehicle/person. Cars ~3.9-4.9 m
+// long, ~1.7-1.9 m wide; transit 18 m (2.5 m wide, roof ~2.9 m, wires at 5.5 m);
+// people ~1.7 m. No real brands or logos: generic shapes, blank number plates,
+// route displays with numbers only. Colour mix is Bucharest-ish (lots of white,
+// grey, black, silver; some blue/red) — see models.colors.
+
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+// ------------------------------------------------------------------ palettes
+
+// Bucharest mix: white/silver/grey dominate, black is common, a few blues and
+// reds, rare beige/green. Repetition = weight (pick with the same RNG style
+// as traffic.js, then setColorAt on the paint mesh).
+const CAR_COLORS = [
+  '#f4f6f8', '#ffffff', '#e9ebee', '#dfe2e5',      // whites
+  '#d3d6d9', '#c2c6ca', '#b1b5b9', '#9ea3a8',      // silvers / light greys
+  '#878c91', '#6e7378', '#585d62', '#45494e',      // mid greys
+  '#33373b', '#26292d', '#1c1e21',                 // dark greys / black
+  '#2e4a7a', '#3d6fb5', '#232f3e',                 // blues (a few)
+  '#9e2b25', '#b8453a',                            // reds (a few)
+  '#7d6f5c', '#5c6b5a',                            // beige / rare green
+];
+
+const SHIRT_COLORS = [
+  '#c0392b', '#2980b9', '#27ae60', '#f39c12', '#8e44ad', '#16a085',
+  '#d35400', '#2c3e50', '#e8e4da', '#7f8c8d', '#c2185b', '#5d4037',
+  '#00838f', '#9e9d24', '#3949ab', '#00695c',
+];
+
+const SKIN_COLORS = [
+  '#f2c9a8', '#e0ac8b', '#c68863', '#a06a48', '#8d5524', '#f7d7bb', '#6e4a2f',
+];
+
+const BAG_COLORS = ['#3a2f28', '#7a1f1f', '#1f3a5c', '#4a4438', '#20242a'];
+
+// Trolleybus stripe / tram body tints (same spirit as traffic.js).
+const TROLLEY_STRIPES = ['#2e7d4f', '#1f6fb2', '#b23a2f', '#e0b23c', '#00838f'];
+const TRAM_COLORS = ['#c8342b', '#e0b23c', '#3a6ea5', '#78909c'];
+
+// ------------------------------------------------------------------ constants
+
+const BUS_WIRE_Y = 5.5;   // contact-wire height (traffic.js)
+const ART_LEN = 18.0;     // articulated length: front section + bellows + rear
+
+// Car body styles (metres). Origin on the ground under the centre, front +Z.
+// hood/deck/belt/roof shape the lofted hull; cz0..cz3 anchor the greenhouse
+// side profile (windscreen base, roof front, roof rear, rear-window base).
+const CAR_STYLES = {
+  hatchback: {
+    len: 3.90, wid: 1.70, wr: 0.30, ww: 0.21, belt: 0.95, hood: 0.82, deck: 0.90,
+    roof: 1.44, cz0: 0.55, cz1: 0.05, cz2: -1.05, cz3: -1.60,
+    headY: 0.70, tailY: 0.78,
+  },
+  sedan: {
+    len: 4.50, wid: 1.76, wr: 0.31, ww: 0.22, belt: 0.95, hood: 0.80, deck: 0.92,
+    roof: 1.42, cz0: 0.75, cz1: 0.15, cz2: -0.85, cz3: -1.55,
+    headY: 0.70, tailY: 0.78,
+  },
+  estate: {
+    len: 4.65, wid: 1.78, wr: 0.31, ww: 0.22, belt: 0.97, hood: 0.82, deck: 0.95,
+    roof: 1.46, cz0: 0.80, cz1: 0.25, cz2: -1.30, cz3: -1.85,
+    headY: 0.72, tailY: 0.80,
+  },
+  suv: {
+    len: 4.55, wid: 1.86, wr: 0.34, ww: 0.25, belt: 1.10, hood: 0.98, deck: 1.06,
+    roof: 1.68, cz0: 0.85, cz1: 0.30, cz2: -1.05, cz3: -1.70, gwid: 1.62,
+    headY: 0.82, tailY: 0.90,
+  },
+  van: {
+    len: 4.90, wid: 1.82, wr: 0.33, ww: 0.23, belt: 1.15, hood: 0.95, deck: 1.15,
+    roof: 1.80, cz0: 1.15, cz1: 0.75, cz2: -1.55, cz3: -1.95,
+    headY: 0.80, tailY: 0.92,
+  },
+  taxi: {
+    len: 4.50, wid: 1.76, wr: 0.31, ww: 0.22, belt: 0.95, hood: 0.80, deck: 0.92,
+    roof: 1.42, cz0: 0.75, cz1: 0.15, cz2: -0.85, cz3: -1.55,
+    headY: 0.70, tailY: 0.78,
+    color: '#e8b53a', // generic Bucharest taxi yellow (default instance tint)
+  },
+};
+const CAR_STYLE_NAMES = Object.keys(CAR_STYLES);
+
+// ------------------------------------------------------------------ geometry helpers
+
+function paintGeom(g, THREE, color) {
+  const n = g.attributes.position.count;
+  const col = new Float32Array(n * 3);
+  const c = new THREE.Color(color);
+  for (let i = 0; i < n; i++) {
+    col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b;
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  return g;
+}
+
+// Merge helper: every part must end up with the same attribute set
+// (position/normal/uv/color) and the same indexed-ness. Normalise to
+// non-indexed — smooth normals survive toNonIndexed, so the lofted hull stays
+// smooth while ExtrudeGeometry parts (non-indexed) and boxes merge cleanly.
+function normPart(g) {
+  let out = g;
+  if (out.index) out = out.toNonIndexed();
+  if (!out.attributes.normal) out.computeVertexNormals();
+  if (!out.attributes.uv) {
+    const n = out.attributes.position.count;
+    // no THREE here (module receives it as a parameter): reuse the
+    // BufferAttribute constructor of the position attribute
+    const AttrCtor = out.attributes.position.constructor;
+    out.setAttribute('uv', new AttrCtor(new Float32Array(n * 2), 2));
+  }
+  return out;
+}
+
+function mergeParts(parts) {
+  const prepped = parts.map(normPart);
+  const merged = mergeGeometries(prepped, false);
+  for (const p of prepped) p.dispose();
+  for (const p of parts) p.dispose();
+  if (!merged) throw new Error('models.js: mergeGeometries returned null (attribute mismatch)');
+  return merged;
+}
+
+function partBox(THREE, w, h, d, x, y, z, color) {
+  const g = new THREE.BoxGeometry(w, h, d);
+  paintGeom(g, THREE, color);
+  g.translate(x, y, z);
+  return g;
+}
+
+function partCylinder(THREE, r, len, seg, x, y, z, color) {
+  const g = new THREE.CylinderGeometry(r, r, len, seg);
+  g.rotateZ(Math.PI / 2); // axle along X
+  paintGeom(g, THREE, color);
+  g.translate(x, y, z);
+  return g;
+}
+
+// Rounded-rectangle ring of points in the XY plane (x lateral, y up),
+// counter-clockwise, used as loft cross-sections. Four corner arcs of
+// arcSeg+1 points each plus one midpoint per straight edge.
+function ringPoints(w, y0, y1, r, arcSeg) {
+  const hw = w / 2;
+  const rc = Math.max(0.001, Math.min(r, hw * 0.98, (y1 - y0) * 0.49));
+  const pts = [];
+  const arc = (cx, cy, a0, a1) => {
+    for (let k = 0; k <= arcSeg; k++) {
+      const a = a0 + (a1 - a0) * (k / arcSeg);
+      pts.push([cx + Math.cos(a) * rc, cy + Math.sin(a) * rc]);
+    }
+  };
+  const PI = Math.PI;
+  arc(hw - rc, y0 + rc, -PI / 2, 0);       // bottom-right corner
+  pts.push([hw, (y0 + y1) / 2]);           // right edge midpoint
+  arc(hw - rc, y1 - rc, 0, PI / 2);        // top-right corner
+  pts.push([0, y1]);                       // top midpoint
+  arc(-(hw - rc), y1 - rc, PI / 2, PI);    // top-left corner
+  pts.push([-hw, (y0 + y1) / 2]);          // left edge midpoint
+  arc(-(hw - rc), y0 + rc, PI, PI * 1.5);  // bottom-left corner
+  pts.push([0, y0]);                       // bottom midpoint
+  return pts;
+}
+
+// Loft a smooth hull through rounded-rect rings stacked along Z (ascending z,
+// i.e. rear -> front). Bridge quads + separate capped fans (hard cap edges),
+// smooth vertex normals. sections: [{ z, w, y0, y1, r }], w = full width.
+function loftHull(THREE, sections, arcSeg) {
+  const rings = sections.map((s) => ringPoints(s.w, s.y0, s.y1, s.r, arcSeg));
+  const M = rings[0].length;
+  const pos = [];
+  const idx = [];
+  sections.forEach((s, i) => {
+    for (const p of rings[i]) pos.push(p[0], p[1], s.z);
+  });
+  // side bridges (CCW rings + ascending z => outward normals)
+  for (let i = 0; i < sections.length - 1; i++) {
+    for (let j = 0; j < M; j++) {
+      const j2 = (j + 1) % M;
+      const a = i * M + j, b = i * M + j2;
+      const c = (i + 1) * M + j2, d = (i + 1) * M + j;
+      idx.push(a, b, c, a, c, d);
+    }
+  }
+  // caps: own vertex copies + a centroid each (crisp nose/tail edges)
+  const capOf = (ringIdx, front) => {
+    const base = pos.length / 3;
+    const ring = rings[ringIdx];
+    for (const p of ring) pos.push(p[0], p[1], sections[ringIdx].z);
+    const cz = sections[ringIdx].z;
+    let cx = 0, cy = 0;
+    for (const p of ring) { cx += p[0]; cy += p[1]; }
+    cx /= ring.length; cy /= ring.length;
+    const cIdx = base + ring.length;
+    pos.push(cx, cy, cz);
+    for (let j = 0; j < M; j++) {
+      const j2 = (j + 1) % M;
+      if (front) idx.push(cIdx, base + j, base + j2);
+      else idx.push(cIdx, base + j2, base + j);
+    }
+  };
+  capOf(sections.length - 1, true);   // front (+Z)
+  capOf(0, false);                    // rear (-Z)
+
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
+
+// Extrude a side profile (points [z, y] along the car's length axis) across
+// the width, with a bevel that rounds every silhouette edge. The shape lives
+// in (x=length, y=height), extruded along z, then rotated so extrusion = X.
+function partExtrude(THREE, pts, width, bev, color) {
+  const shape = new THREE.Shape();
+  shape.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) shape.lineTo(pts[i][0], pts[i][1]);
+  shape.closePath();
+  const depth = Math.max(width - 2 * bev, 0.02);
+  const g = new THREE.ExtrudeGeometry(shape, {
+    depth, bevelEnabled: true, bevelThickness: bev, bevelSize: bev,
+    bevelOffset: 0, bevelSegments: 2, curveSegments: 1, steps: 1,
+  });
+  g.rotateY(-Math.PI / 2); // shape x -> world +z, extrusion -> world x
+  // recentre on x: extrusion spanned [-(depth+bev), bev] -> shift by depth/2
+  g.translate(depth / 2, 0, 0);
+  paintGeom(g, THREE, color);
+  return g;
+}
+
+// Straight bar from (y0, z0) to (y1, z1) in the local Y-Z plane at lateral x
+// (same helper as traffic.js, for trolley poles / pantograph arms).
+function barBetween(THREE, x, y0, z0, y1, z1, w, color) {
+  const dy = y1 - y0, dz = z1 - z0;
+  const len = Math.hypot(dy, dz);
+  const g = new THREE.BoxGeometry(w, len, w);
+  paintGeom(g, THREE, color);
+  g.rotateX(Math.atan2(dz, dy));
+  g.translate(x, (y0 + y1) / 2, (z0 + z1) / 2);
+  return g;
+}
+
+// One wheel: tyre + (hi only) rim disc and hub. Axle along X.
+function wheelParts(THREE, x, y, z, R, WW, hi) {
+  const parts = [partCylinder(THREE, R, WW, hi ? 12 : 7, x, y, z, '#141519')];
+  if (hi) {
+    const out = x >= 0 ? 1 : -1;
+    parts.push(partCylinder(THREE, R * 0.60, WW * 0.55, 10,
+      x + out * WW * 0.26, y, z, '#a9aeb4'));
+    parts.push(partCylinder(THREE, R * 0.16, WW * 0.62, 6,
+      x + out * WW * 0.30, y, z, '#5a5f64'));
+  }
+  return parts;
+}
+
+// ------------------------------------------------------------------ cars
+
+// Lofted hull cross-sections, rear -> front (ascending z).
+function carHullSections(S, lod) {
+  const L = S.len, W = S.wid, hz = L / 2;
+  const hood = S.hood, belt = S.belt, deck = S.deck;
+  const cz0 = S.cz0, cz3 = S.cz3;
+  const deckZ = Math.max(cz3 - 0.28, -hz + 0.30);
+  const sec = (z, w, y0, y1, r) => ({ z, w, y0, y1, r });
+  const all = [
+    sec(-hz + 0.03, W * 0.82, 0.38, deck - 0.16, 0.13),   // tail face
+    sec(-hz + 0.24, W * 0.955, 0.32, deck - 0.03, 0.15),
+    sec(deckZ, W * 0.99, 0.31, deck + 0.01, 0.15),        // rear deck
+    sec(cz3 + 0.15, W * 0.995, 0.30, belt - 0.01, 0.15),  // rear quarter
+    sec((cz0 + cz3) / 2, W, 0.30, belt, 0.15),            // doors
+    sec(cz0 - 0.05, W, 0.30, belt - 0.02, 0.15),          // cowl
+    sec(cz0 + 0.35, W, 0.30, (hood + belt) / 2 + 0.02, 0.16), // fenders
+    sec(hz - 0.24, W * 0.965, 0.31, hood - 0.01, 0.16),   // bonnet
+    sec(hz - 0.03, W * 0.84, 0.36, hood - 0.14, 0.13),    // nose face
+  ];
+  if (lod) return [all[0], all[2], all[4], all[7], all[8]];
+  return all;
+}
+
+function buildCar(THREE, style, lod) {
+  const S = CAR_STYLES[style];
+  if (!S) throw new Error('models.js: unknown car style ' + style);
+  const L = S.len, W = S.wid, hz = L / 2;
+  const belt = S.belt, roof = S.roof;
+  const gw = S.gwid || (W - 0.16); // greenhouse (glass) width
+  const bev = lod ? 0.03 : 0.05;
+  const paint = [], trim = [];
+
+  // hull + greenhouse glass + roof panel (hull is white — tinted per instance)
+  paint.push(paintGeom(loftHull(THREE, carHullSections(S, lod), lod ? 1 : 3),
+    THREE, '#ffffff'));
+  trim.push(partExtrude(THREE, [
+    [S.cz0, belt - 0.10], [S.cz1, roof - 0.03], [S.cz2, roof], [S.cz3, belt - 0.10],
+  ], gw, bev, '#222a33'));
+  if (!lod) {
+    paint.push(partExtrude(THREE, [
+      [S.cz1 - 0.10, roof + 0.05], [S.cz2 + 0.10, roof + 0.05],
+      [S.cz2 + 0.10, roof - 0.07], [S.cz1 - 0.10, roof - 0.07],
+    ], gw + 0.06, 0.025, '#ffffff'));
+  }
+
+  // bumpers + lower intake
+  trim.push(partBox(THREE, W * 0.92, 0.22, 0.26, 0, 0.47, hz - 0.09, '#33383e'));
+  trim.push(partBox(THREE, W * 0.92, 0.22, 0.26, 0, 0.49, -hz + 0.09, '#33383e'));
+  trim.push(partBox(THREE, W * 0.46, 0.10, 0.06, 0, 0.40, hz - 0.02, '#1b1e22'));
+
+  // head / tail lights (day lenses; night anchors are separate geometries)
+  for (const sx of [1, -1]) {
+    trim.push(partBox(THREE, 0.34, 0.12, 0.10, sx * (W / 2 - 0.30), S.headY, hz - 0.03, '#e9ecdf'));
+    trim.push(partBox(THREE, 0.30, 0.11, 0.08, sx * (W / 2 - 0.27), S.tailY, -hz + 0.03, '#b3271e'));
+  }
+
+  if (!lod) {
+    // mirrors: arm + housing at the A-pillar line
+    for (const sx of [1, -1]) {
+      paint.push(partBox(THREE, 0.09, 0.03, 0.05, sx * (W / 2 + 0.02), belt + 0.13, S.cz0 - 0.10, '#ffffff'));
+      paint.push(partBox(THREE, 0.06, 0.10, 0.13, sx * (W / 2 + 0.07), belt + 0.16, S.cz0 - 0.10, '#ffffff'));
+    }
+    // number plates (blank, with the blue EU strip on the left)
+    for (const sz of [1, -1]) {
+      trim.push(partBox(THREE, 0.50, 0.11, 0.025, 0, 0.47, sz * (hz + 0.045), '#eceadb'));
+      trim.push(partBox(THREE, 0.055, 0.11, 0.028, -0.222, 0.47, sz * (hz + 0.047), '#24408e'));
+    }
+    if (style === 'suv') { // roof rails
+      for (const sx of [1, -1]) {
+        paint.push(partBox(THREE, 0.05, 0.05, 1.30, sx * (gw / 2 - 0.15), roof + 0.09, (S.cz1 + S.cz2) / 2, '#ffffff'));
+      }
+    }
+    if (style === 'taxi') { // roof sign (generic, no logo; white = takes the taxi tint)
+      paint.push(partBox(THREE, 0.52, 0.13, 0.22, 0, roof + 0.115, S.cz1 + 0.30, '#ffffff'));
+      trim.push(partBox(THREE, 0.56, 0.03, 0.26, 0, roof + 0.055, S.cz1 + 0.30, '#2a2d31'));
+    }
+  }
+
+  // wheels
+  const wzF = hz - 0.85, wzR = -(hz - 0.90);
+  const wx = W / 2 - S.ww * 0.5 + 0.015;
+  for (const sx of [1, -1]) {
+    trim.push(...wheelParts(THREE, sx * wx, S.wr, wzF, S.wr, S.ww, !lod));
+    trim.push(...wheelParts(THREE, sx * wx, S.wr, wzR, S.wr, S.ww, !lod));
+  }
+
+  // night-light anchors (share the car's instance matrices)
+  const head = mergeParts([
+    partBox(THREE, 0.36, 0.13, 0.06, W / 2 - 0.30, S.headY, hz + 0.01, '#ffffff'),
+    partBox(THREE, 0.36, 0.13, 0.06, -(W / 2 - 0.30), S.headY, hz + 0.01, '#ffffff'),
+  ]);
+  const tail = mergeParts([
+    partBox(THREE, 0.32, 0.12, 0.06, W / 2 - 0.27, S.tailY, -hz - 0.01, '#ffffff'),
+    partBox(THREE, 0.32, 0.12, 0.06, -(W / 2 - 0.27), S.tailY, -hz - 0.01, '#ffffff'),
+  ]);
+
+  const lodV = lod ? null : buildCar(THREE, style, true);
+  return {
+    kind: 'car', style,
+    paint: mergeParts(paint),
+    trim: mergeParts(trim),
+    lodPaint: lodV ? lodV.paint : null,
+    lodTrim: lodV ? lodV.trim : null,
+    head, tail,
+    dims: { len: L, wid: W, hei: roof },
+    defaultColor: S.color || null,
+  };
+}
+
+// ------------------------------------------------------------------ transit
+
+// 18 m articulated body: front section z in [-0.8, 9.0], bellows
+// [-2.0, -0.8], rear section [-9.0, -2.0]. kind: bus|trolleybus|tram.
+function buildTransit(THREE, kind, lod) {
+  const W = 2.50;
+  const trol = kind === 'trolleybus';
+  const tram = kind === 'tram';
+  const bodyCol = trol ? '#ece8dd' : '#ffffff'; // troleibuz: crem; others tint per instance
+  const paint = [], trim = [];
+
+  const section = (z0, z1, withFront) => {
+    const len = z1 - z0, cz = (z0 + z1) / 2;
+    paint.push(partBox(THREE, W - 0.06, 1.65, len, 0, 1.875, cz, bodyCol));
+    trim.push(partBox(THREE, W, 0.60, len, 0, 0.75, cz, '#31353b'));       // skirt
+    trim.push(partBox(THREE, W + 0.02, 0.70, len - 0.6, 0, 2.10, cz, '#232a33')); // window band
+    trim.push(partBox(THREE, W - 0.10, 0.14, len - 0.2, 0, 2.77, cz, '#c9ced3')); // roof
+  };
+  section(-0.8, 9.0, true);
+  section(-9.0, -2.0, false);
+
+  // front face: windscreen, grille, bumper, headlights
+  trim.push(partBox(THREE, W - 0.20, 1.10, 0.10, 0, 1.95, 8.98, '#232a33'));
+  trim.push(partBox(THREE, 1.10, 0.16, 0.06, 0, 1.22, 8.99, '#1b1e22'));
+  trim.push(partBox(THREE, W - 0.04, 0.34, 0.30, 0, 0.62, 8.95, '#23262a'));
+  for (const sx of [1, -1]) {
+    trim.push(partBox(THREE, 0.42, 0.14, 0.08, sx * 0.88, 0.98, 8.99, '#e9ecdf'));
+  }
+  // rear face: window, bumper, vertical tail-light stacks
+  trim.push(partBox(THREE, W - 0.30, 0.80, 0.10, 0, 2.05, -8.98, '#232a33'));
+  trim.push(partBox(THREE, W - 0.04, 0.34, 0.30, 0, 0.62, -8.95, '#23262a'));
+  for (const sx of [1, -1]) {
+    trim.push(partBox(THREE, 0.30, 0.40, 0.08, sx * 0.95, 1.05, -8.99, '#b3271e'));
+  }
+
+  // bellows (accordion joint)
+  trim.push(partBox(THREE, W - 0.30, 2.20, 1.20, 0, 1.65, -1.40, '#23262a'));
+  if (!lod) {
+    for (let i = 0; i < 5; i++) {
+      trim.push(partBox(THREE, W - 0.14, 2.34, 0.07, 0, 1.65, -1.90 + i * 0.25, '#2e3238'));
+    }
+  }
+  // underbelly
+  trim.push(partBox(THREE, W - 0.30, 0.30, ART_LEN - 0.20, 0, 0.42, 0, '#191c20'));
+
+  // doors: dark frame + glass leaf + white divider, both sides
+  const doorZ = [7.15, 0.35, -4.80];
+  for (const z of doorZ) {
+    for (const sx of [1, -1]) {
+      trim.push(partBox(THREE, 0.045, 1.90, 1.38, sx * (W / 2 + 0.005), 1.62, z, '#22262b'));
+      trim.push(partBox(THREE, 0.050, 1.74, 1.22, sx * (W / 2 + 0.02), 1.62, z, '#232a33'));
+      if (!lod) {
+        paint.push(partBox(THREE, 0.055, 1.78, 0.05, sx * (W / 2 + 0.02), 1.62, z, '#ffffff'));
+      }
+    }
+  }
+
+  // roof pods
+  if (!lod) {
+    trim.push(partBox(THREE, 1.30, 0.20, 2.40, 0, 2.94, 4.60, '#b9bec3'));
+    trim.push(partBox(THREE, 1.10, 0.16, 1.60, 0, 2.92, -5.50, '#b9bec3'));
+  }
+
+  // wheels: front axle, drive axle, trailer axle
+  const axles = [7.30, 0.60, -5.90];
+  for (const z of axles) {
+    for (const sx of [1, -1]) {
+      trim.push(...wheelParts(THREE, sx * 1.06, 0.50, z, 0.50, 0.30, !lod));
+    }
+  }
+
+  // roof gear: trolley poles (trolleybus) or pantograph (tram)
+  if (trol) {
+    const px = 0.55, y0 = 2.99, z0 = 2.60, y1 = BUS_WIRE_Y - 0.02, z1 = -0.90;
+    for (const sx of [px, -px]) {
+      trim.push(partBox(THREE, 0.26, 0.30, 0.70, sx, y0, z0, '#31353b'));
+      trim.push(barBetween(THREE, sx, y0, z0, y1, z1, 0.07, '#8b9096'));
+      trim.push(partBox(THREE, 0.10, 0.10, 0.30, sx, y1, z1, '#8b9096'));
+    }
+  } else if (tram) {
+    // single-arm pantograph (same shapes as traffic.js, shifted onto the rear section)
+    trim.push(partBox(THREE, 1.50, 0.12, 2.00, 0, 2.86, -4.90, '#31353b'));
+    trim.push(barBetween(THREE, 0, 2.92, -4.00, 4.10, -5.30, 0.08, '#8b9096'));
+    trim.push(barBetween(THREE, 0, 4.10, -5.30, 5.34, -4.55, 0.07, '#8b9096'));
+    trim.push(partBox(THREE, 1.90, 0.06, 0.18, 0, 5.38, -4.55, '#8b9096'));
+    trim.push(partBox(THREE, 0.90, 0.06, 0.14, 0, 5.45, -4.55, '#8b9096'));
+  }
+
+  // livery stripe (white; tint per instance) — follows both sections
+  const stripe = mergeParts([
+    partBox(THREE, W + 0.06, 0.34, 9.70, 0, 1.30, 4.10, '#ffffff'),
+    partBox(THREE, W + 0.06, 0.34, 6.90, 0, 1.30, -5.50, '#ffffff'),
+  ]);
+
+  // night-light anchors
+  const head = mergeParts([
+    partBox(THREE, 0.44, 0.15, 0.06, 0.88, 0.98, 9.02, '#ffffff'),
+    partBox(THREE, 0.44, 0.15, 0.06, -0.88, 0.98, 9.02, '#ffffff'),
+  ]);
+  const tail = mergeParts([
+    partBox(THREE, 0.32, 0.42, 0.06, 0.95, 1.05, -9.02, '#ffffff'),
+    partBox(THREE, 0.32, 0.42, 0.06, -0.95, 1.05, -9.02, '#ffffff'),
+  ]);
+
+  const lodV = lod ? null : buildTransit(THREE, kind, true);
+  return {
+    kind,
+    paint: mergeParts(paint),
+    trim: mergeParts(trim),
+    lodPaint: lodV ? lodV.paint : null,
+    lodTrim: lodV ? lodV.trim : null,
+    stripe,
+    head, tail,
+    dims: { len: ART_LEN, wid: W, hei: 2.9 },
+  };
+}
+
+// ------------------------------------------------------------------ people
+
+// Vertex-shader walk cycle (no skeleton). Injected into a Lambert material;
+// per-vertex aPivot/aSwing, per-instance aPhase/aFreq/aMove/aScale.
+function makeWalkInjector(personUniforms) {
+  return function injectWalk(shader) {
+    shader.uniforms.uTime = personUniforms.uTime;
+    let vs = shader.vertexShader;
+    vs = 'attribute vec3 aPivot;\nattribute float aSwing;\n' +
+      'attribute float aPhase;\nattribute float aFreq;\nattribute float aMove;\nattribute float aScale;\n' +
+      'uniform float uTime;\n' + vs;
+    // rotate object normals with the limb swing (only lit materials have this chunk)
+    if (vs.includes('#include <beginnormal_vertex>')) {
+      vs = vs.replace('#include <beginnormal_vertex>',
+        'vec3 objectNormal = vec3( normal );\n' +
+        'float waN = aSwing * sin(uTime * aFreq + aPhase) * aMove;\n' +
+        'float wcN = cos(waN), wsN = sin(waN);\n' +
+        'objectNormal = vec3(objectNormal.x, wcN * objectNormal.y - wsN * objectNormal.z, wsN * objectNormal.y + wcN * objectNormal.z);\n' +
+        '#ifdef USE_TANGENT\nvec3 objectTangent = vec3( tangent.xyz );\n#endif');
+    }
+    vs = vs.replace('#include <begin_vertex>',
+      'vec3 transformed = vec3( position );\n' +
+      'float waP = aSwing * sin(uTime * aFreq + aPhase) * aMove;\n' +
+      'float wcP = cos(waP), wsP = sin(waP);\n' +
+      'vec3 pv = transformed - aPivot;\n' +
+      'transformed = vec3(pv.x, wcP * pv.y - wsP * pv.z, wsP * pv.y + wcP * pv.z) + aPivot;\n' +
+      // vertical bob for torso/head (limbs keep their feet near the ground),
+      // plus a subtle idle sway while standing (aMove = 0)
+      'float bobW = clamp(1.0 - abs(aSwing) * 3.0, 0.0, 1.0);\n' +
+      'float bob = abs(sin(uTime * aFreq + aPhase)) * bobW * aMove;\n' +
+      'transformed.y += (0.030 * bob + 0.010 * (1.0 - aMove) * (0.5 + 0.5 * sin(uTime * 1.7 + aPhase * 2.0))) * aScale;\n' +
+      'transformed *= aScale;');
+    shader.vertexShader = vs;
+  };
+}
+
+// Tag a geometry with the limb attributes (pivot + swing amplitude in rad).
+function limbTag(g, THREE, pivot, swing) {
+  const n = g.attributes.position.count;
+  const piv = new Float32Array(n * 3);
+  const sw = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    piv[i * 3] = pivot[0]; piv[i * 3 + 1] = pivot[1]; piv[i * 3 + 2] = pivot[2];
+    sw[i] = swing;
+  }
+  g.setAttribute('aPivot', new THREE.BufferAttribute(piv, 3));
+  g.setAttribute('aSwing', new THREE.BufferAttribute(sw, 1));
+  return g;
+}
+
+function buildPersonBody(THREE) {
+  const shirt = '#ffffff';   // tinted per instance (setColorAt)
+  const trousers = '#2a2d38';
+  const shoe = '#26221e';
+  const parts = [];
+
+  // legs (hip pivot, swing +-0.42 rad) + shoes
+  for (const sx of [1, -1]) {
+    const swing = sx > 0 ? 0.42 : -0.42;
+    const leg = new THREE.CylinderGeometry(0.075, 0.055, 0.86, 7);
+    leg.translate(sx * 0.095, 0.49, 0);
+    paintGeom(leg, THREE, trousers);
+    parts.push(limbTag(leg, THREE, [sx * 0.095, 0.92, 0], swing));
+
+    const sh = partBox(THREE, 0.09, 0.06, 0.24, sx * 0.095, 0.05, 0.045, shoe);
+    parts.push(limbTag(sh, THREE, [sx * 0.095, 0.92, 0], swing));
+  }
+  // hips + torso (tapered towards the shoulders) + shoulder balls
+  const hips = partBox(THREE, 0.30, 0.16, 0.20, 0, 0.97, 0, trousers);
+  parts.push(limbTag(hips, THREE, [0, 0.92, 0], 0));
+
+  const torso = new THREE.BoxGeometry(0.34, 0.48, 0.22);
+  {
+    const p = torso.attributes.position;
+    for (let i = 0; i < p.count; i++) {
+      if (p.getY(i) > 0) { p.setX(i, p.getX(i) * 0.86); p.setZ(i, p.getZ(i) * 0.86); }
+    }
+  }
+  torso.translate(0, 1.26, 0);
+  paintGeom(torso, THREE, shirt);
+  parts.push(limbTag(torso, THREE, [0, 1.2, 0], 0));
+
+  for (const sx of [1, -1]) {
+    const ball = new THREE.SphereGeometry(0.055, 6, 4);
+    ball.translate(sx * 0.19, 1.46, 0);
+    paintGeom(ball, THREE, shirt);
+    parts.push(limbTag(ball, THREE, [0, 1.2, 0], 0));
+  }
+  // arms (shoulder pivot, opposite swing to the same-side leg)
+  for (const sx of [1, -1]) {
+    const swing = sx > 0 ? 0.30 : -0.30;
+    const arm = new THREE.CylinderGeometry(0.048, 0.040, 0.56, 6);
+    arm.translate(sx * 0.235, 1.16, 0);
+    paintGeom(arm, THREE, shirt);
+    parts.push(limbTag(arm, THREE, [sx * 0.235, 1.44, 0], swing));
+  }
+  return mergeParts(parts);
+}
+
+function buildPersonHead(THREE) {
+  const head = new THREE.IcosahedronGeometry(0.105, 1);
+  head.scale(1, 1.12, 1.02);
+  head.translate(0, 1.605, 0);
+  paintGeom(head, THREE, '#ffffff'); // tinted per instance (skin)
+  const hair = new THREE.IcosahedronGeometry(0.112, 1);
+  hair.scale(1.04, 0.82, 1.04);
+  hair.translate(0, 1.645, -0.012);
+  paintGeom(hair, THREE, '#241a12');
+  const g = mergeParts([head, hair]);
+  // same attributes as the body (material shader expects them); no swing
+  return limbTag(g, THREE, [0, 1.5, 0], 0);
+}
+
+function buildPersonBag(THREE) {
+  // tote at the right hand: white body (tint per instance) + dark strap
+  return mergeParts([
+    partBox(THREE, 0.10, 0.26, 0.22, 0.30, 0.70, 0.02, '#ffffff'),
+    partBox(THREE, 0.03, 0.60, 0.03, 0.26, 1.02, 0.02, '#3a2f28'),
+    partBox(THREE, 0.025, 0.03, 0.20, 0.30, 0.845, 0.02, '#3a2f28'),
+  ]);
+}
+
+// ------------------------------------------------------------------ factory
+
+export function createModels(THREE) {
+  const personUniforms = { uTime: { value: 0 } };
+  const disposables = [];
+  const track = (x) => { disposables.push(x); return x; };
+
+  // ------------------------------------------------------------- materials
+  const carMat = track(new THREE.MeshStandardMaterial({
+    vertexColors: true, roughness: 0.42, metalness:0.22, envMapIntensity: 0.9,
+  }));
+  const busMat = track(new THREE.MeshStandardMaterial({
+    vertexColors: true, roughness: 0.5, metalness: 0.15, envMapIntensity: 0.7,
+  }));
+  const lampHead = track(new THREE.MeshBasicMaterial({ color: '#ffe9b8', toneMapped: false }));
+  const lampTail = track(new THREE.MeshBasicMaterial({ color: '#ff5030', toneMapped: false }));
+
+  // person material: Lambert + walk-cycle injection; body/head/bag share it
+  // (bag geometry gets harmless zero limb attributes).
+  const injectWalk = makeWalkInjector(personUniforms);
+  const personMat = track(new THREE.MeshLambertMaterial({ vertexColors: true }));
+  personMat.onBeforeCompile = injectWalk;
+  personMat.customProgramCacheKey = () => 'paj-person-walk-v1';
+  const personDepth = track(new THREE.MeshDepthMaterial({
+    depthPacking: THREE.RGBADepthPacking,
+  }));
+  personDepth.onBeforeCompile = injectWalk;
+  personDepth.customProgramCacheKey = () => 'paj-person-depth-walk-v1';
+
+  // route-number display textures/materials, cached per text
+  const routeTextures = new Map();
+  const routeMats = new Map();
+  const routeGeomCache = new Map();
+  function routeDisplay(text) {
+    const t = String(text == null ? '86' : text);
+    if (!routeTextures.has(t)) {
+      const c = document.createElement('canvas');
+      c.width = 128; c.height = 48;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#14171b';
+      ctx.fillRect(0, 0, 128, 48);
+      ctx.fillStyle = '#ffb03a';
+      ctx.font = '700 34px "Courier New", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(t, 64, 26);
+      const tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      routeTextures.set(t, tex);
+      routeMats.set(t, track(new THREE.MeshBasicMaterial({ map: tex, toneMapped: false })));
+    }
+    if (!routeGeomCache.has(t)) {
+      // slightly in front of the body face (z=9.0) and clear of the
+      // windscreen (top at y=2.50) so nothing z-fights
+      const g = new THREE.PlaneGeometry(1.50, 0.40);
+      g.translate(0, 2.60, 9.06);
+      routeGeomCache.set(t, g);
+    }
+    return { geometry: routeGeomCache.get(t), material: routeMats.get(t) };
+  }
+
+  // ------------------------------------------------------------- caches
+  const carCache = new Map();
+  const transitCache = new Map();
+
+  function car(style) {
+    const key = CAR_STYLES[style] ? style : 'sedan';
+    if (!carCache.has(key)) {
+      const v = buildCar(THREE, key, false);
+      v.material = carMat;
+      carCache.set(key, v);
+    }
+    return carCache.get(key);
+  }
+
+  function transit(kind) {
+    if (!transitCache.has(kind)) {
+      const v = buildTransit(THREE, kind, false);
+      v.material = busMat;
+      v.display = routeDisplay('86');
+      transitCache.set(kind, v);
+    }
+    return transitCache.get(kind);
+  }
+
+  // ------------------------------------------------------------- person
+  function person() {
+    const bodyGeom = track(buildPersonBody(THREE));
+    const headGeom = track(buildPersonHead(THREE));
+    const bagGeom = track(buildPersonBag(THREE));
+    // plain (non-injected) attribute set for the bag, so it can share personMat
+    limbTag(bagGeom, THREE, [0, 0, 0], 0);
+
+    // safe defaults until fill() runs: standing, full height. Plain
+    // per-vertex attributes (constant) so they work for any instance count;
+    // fill() replaces them on body+head with InstancedBufferAttributes.
+    const defaults = (geom) => {
+      const n = geom.attributes.position.count;
+      const mk = (v) => new THREE.BufferAttribute(new Float32Array(n).fill(v), 1);
+      geom.setAttribute('aPhase', mk(0));
+      geom.setAttribute('aFreq', mk(6.2));
+      geom.setAttribute('aMove', mk(0));
+      geom.setAttribute('aScale', mk(1));
+    };
+    defaults(bodyGeom);
+    defaults(headGeom);
+    defaults(bagGeom); // stand-still, full height, until a fill() covers it
+
+    const body = { geometry: bodyGeom, material: personMat };
+    const head = { geometry: headGeom, material: personMat };
+    const bag = { geometry: bagGeom, material: personMat };
+
+    // fill(count, fn): create the per-instance walk attributes on body+head.
+    // fn(i, rec) may set rec.phase / rec.freq / rec.move / rec.scale.
+    function fill(count, fn) {
+      const n = Math.max(1, count | 0);
+      const ph = new Float32Array(n);
+      const fq = new Float32Array(n);
+      const mv = new Float32Array(n);
+      const sc = new Float32Array(n);
+      const rec = { phase: 0, freq: 6.2, move: 1, scale: 1 };
+      for (let i = 0; i < n; i++) {
+        rec.phase = 0; rec.freq = 6.2; rec.move = 1; rec.scale = 1;
+        if (fn) fn(i, rec);
+        ph[i] = rec.phase; fq[i] = rec.freq; mv[i] = rec.move; sc[i] = rec.scale;
+      }
+      for (const geom of [bodyGeom, headGeom]) {
+        geom.setAttribute('aPhase', new THREE.InstancedBufferAttribute(ph, 1));
+        geom.setAttribute('aFreq', new THREE.InstancedBufferAttribute(fq, 1));
+        geom.setAttribute('aMove', new THREE.InstancedBufferAttribute(mv, 1));
+        geom.setAttribute('aScale', new THREE.InstancedBufferAttribute(sc, 1));
+      }
+    }
+
+    return { body, head, bag, fill, depthMaterial: personDepth, uniforms: personUniforms };
+  }
+
+  // ------------------------------------------------------------- api
+  return {
+    car,
+    bus: () => transit('bus'),
+    trolleybus: () => transit('trolleybus'),
+    tram: () => transit('tram'),
+    person,
+    routeDisplay,
+    // call once per frame with elapsedTime; syncs the walk-cycle uTime uniform
+    update(elapsed) {
+      personUniforms.uTime.value = elapsed || 0;
+    },
+    materials: { car: carMat, bus: busMat, person: personMat, lampHead, lampTail },
+    colors: {
+      cars: CAR_COLORS, shirts: SHIRT_COLORS, skins: SKIN_COLORS, bags: BAG_COLORS,
+      trolleyStripes: TROLLEY_STRIPES, tram: TRAM_COLORS,
+    },
+    carStyles: CAR_STYLE_NAMES.slice(),
+    dispose() {
+      for (const d of disposables) {
+        if (d && typeof d.dispose === 'function') d.dispose();
+      }
+      disposables.length = 0;
+      carCache.clear();
+      transitCache.clear();
+      routeTextures.clear();
+      routeMats.clear();
+      routeGeomCache.clear();
+    },
+  };
+}
+
+export { CAR_COLORS, SHIRT_COLORS, SKIN_COLORS, CAR_STYLES, CAR_STYLE_NAMES, BUS_WIRE_Y, ART_LEN };

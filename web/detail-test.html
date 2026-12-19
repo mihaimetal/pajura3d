@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="ro">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pajura 3D · test clădiri detaliate</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #dfe8ee; }
+  canvas { display: block; }
+  #hud {
+    position: fixed; left: 10px; bottom: 10px; z-index: 10;
+    font: 12px/1.5 ui-monospace, monospace; color: #22303a;
+    background: rgba(255, 255, 255, 0.78); border-radius: 6px; padding: 6px 10px;
+    pointer-events: none; white-space: pre;
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="hud">se încarcă…</div>
+<script type="module">
+import * as THREE from 'three';
+import { buildDetailedBuildings } from './detail.js';
+
+const Q = new URLSearchParams(location.search);
+const night = Q.has('night');
+
+// ------------------------------------------------------------------ renderer / scene
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(1);
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setClearColor(night ? '#141a26' : '#cfe0ea', 1);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(night ? '#141a26' : '#e2eaf0', 900, 5200);
+
+const camera = new THREE.PerspectiveCamera(58, window.innerWidth / window.innerHeight, 0.3, 12000);
+
+if (night) {
+  scene.add(new THREE.HemisphereLight('#39456b', '#1c1a17', 0.7));
+  const moon = new THREE.DirectionalLight('#a8bce0', 0.5);
+  moon.position.set(-600, 900, 400);
+  scene.add(moon);
+} else {
+  scene.add(new THREE.HemisphereLight('#eaf2ff', '#cfc4ae', 1.9));
+  const sun = new THREE.DirectionalLight('#fff3e0', 2.4);
+  sun.position.set(-800, 1400, 600);
+  scene.add(sun);
+  const fill = new THREE.DirectionalLight('#dde8f4', 0.8);
+  fill.position.set(700, 500, -900);
+  scene.add(fill);
+}
+
+// ground plan
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(16000, 16000),
+  new THREE.MeshLambertMaterial({ color: night ? '#2a2e28' : '#e4e7e1' })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = -0.05;
+scene.add(ground);
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ------------------------------------------------------------------ date
+
+async function fetchJson(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(res.status + ' ' + res.statusText);
+  return res.json();
+}
+
+const hud = document.getElementById('hud');
+let data;
+try {
+  data = await fetchJson('scene.json');
+} catch (e) {
+  data = await fetchJson('sample-scene.json');
+}
+
+const buildings = data.buildings || [];
+
+// ------------------------------------------------------------------ clădiri detaliate
+
+const t0 = performance.now();
+const detail = buildDetailedBuildings(THREE, buildings, { night });
+const buildMs = performance.now() - t0;
+scene.add(detail.group);
+
+let tris = 0, verts = 0, meshCount = 0, nanCount = 0;
+detail.group.traverse((o) => {
+  if (o.isMesh && o.geometry) {
+    meshCount++;
+    const g = o.geometry;
+    verts += g.attributes.position.count;
+    tris += g.attributes.position.count / 3;
+    for (const name of ['position', 'normal', 'color']) {
+      const a = g.attributes[name];
+      if (!a) continue;
+      const arr = a.array;
+      for (let k = 0; k < arr.length; k++) {
+        if (!Number.isFinite(arr[k])) { nanCount++; break; }
+      }
+    }
+  }
+});
+
+// ------------------------------------------------------------------ cameră: lângă un grup de blocuri
+
+// caută clădirea apartments cu cei mai mulți vecini apartments în 80 m
+function ringCentroid(b) {
+  let x = 0, y = 0;
+  for (const p of b.ring) { x += p[0]; y += p[1]; }
+  return [x / b.ring.length, y / b.ring.length];
+}
+
+let focus = null, bestN = -1;
+buildings.forEach((b, i) => {
+  if (b.type !== 'apartments' || !b.ring || b.ring.length < 3) return;
+  if ((b.levels || 0) < 4 && b.h < 12) return;
+  const [cx, cy] = ringCentroid(b);
+  let n = 0;
+  for (const o of buildings) {
+    if (o === b || !o.ring || o.ring.length < 3) continue;
+    if (o.type !== 'apartments' && !(o.type === 'yes' && o.h >= 12)) continue;
+    const [ox, oy] = ringCentroid(o);
+    if ((ox - cx) * (ox - cx) + (oy - cy) * (oy - cy) < 6400) n++;
+  }
+  if (n > bestN) { bestN = n; focus = { i, cx, cy, b }; }
+});
+
+function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+if (focus) {
+  // camera toward the middle of the longest facade, along its outward normal
+  const b = focus.b;
+  let best = 0, bestL = -1;
+  for (let k = 0; k < b.ring.length; k++) {
+    const p = b.ring[k], q = b.ring[(k + 1) % b.ring.length];
+    const L = Math.hypot(q[0] - p[0], q[1] - p[1]);
+    if (L > bestL) { bestL = L; best = k; }
+  }
+  const p = b.ring[best], q = b.ring[(best + 1) % b.ring.length];
+  const mx = (p[0] + q[0]) / 2, my = (p[1] + q[1]) / 2;
+  const L = Math.max(bestL, 1e-6);
+  const dx = (q[0] - p[0]) / L, dy = (q[1] - p[1]) / L;
+  // normală spre exterior (inel CCW): (dy,-dx) în date -> (dy, dx) în lume (X=x, Z=-y);
+  // verificăm că arată de la centroid
+  let nx = dy, nz = dx;
+  const [ccx, ccy] = ringCentroid(b);
+  if ((mx - ccx) * nx + (-(my - ccy)) * nz < 0) { nx = -nx; nz = -nz; }
+  const wx = mx, wz = -my;
+  const dist = clamp(bestL * 1.6, 55, 90);
+  camera.position.set(wx + nx * dist, 30, wz + nz * dist);
+  camera.lookAt(wx, 5, wz);
+} else {
+  camera.position.set(60, 50, 120);
+  camera.lookAt(0, 0, 0);
+}
+
+// ------------------------------------------------------------------ test pick
+
+const raycaster = new THREE.Raycaster();
+let pickInfo = 'pick: (nesincronizat)';
+function doPickTest() {
+  // camera.matrixWorld e actualizat doar la render; fără asta raycasterul
+  // pornește din originea lumii (matrice identitate)
+  camera.updateMatrixWorld(true);
+  // grilă 3x3 de raze: every hit should map back to a building index
+  const pts = [[0, 0], [-0.45, 0.15], [0.45, 0.15], [-0.45, -0.25], [0.45, -0.25],
+    [0, 0.45], [0, -0.45], [-0.8, 0], [0.8, 0]];
+  const out = [];
+  let hits7 = 0;
+  for (const [x, y] of pts) {
+    raycaster.setFromCamera(new THREE.Vector2(x, y), camera);
+    const hs = raycaster.intersectObjects(detail.group.children, false);
+    if (!hs.length) { out.push('—'); continue; }
+    hits7++;
+    const idx = detail.pick(hs[0]);
+    const b = idx >= 0 ? buildings[idx] : null;
+    out.push(idx + (b && b.type ? '(' + b.type + ')' : '(?)') + '@' + hs[0].distance.toFixed(0));
+  }
+  const f = focus;
+  pickInfo = 'pick ' + hits7 + '/9: ' + out.join(' ') +
+    '\nfocal: #' + (f ? f.i : '?') + (f ? ' ' + f.b.type + ' „' + (f.b.name || '') + '” ' +
+      'ring=' + f.b.ring.length + ' h=' + f.b.h + ' vecini=' + bestN : '');
+}
+doPickTest();
+
+// ------------------------------------------------------------------ buclă
+// renderer.setAnimationLoop (rAF): în Chrome headless cu --virtual-time-budget
+// cadrule avansează constant, iar captura arată scena după ~20 s de simulare.
+
+let frames = 0;
+function step() {
+  try {
+    renderer.render(scene, camera);
+  } catch (e) {
+    hud.textContent = 'ERR: ' + (e && e.stack ? e.stack.split('\n').slice(0, 3).join(' | ') : e);
+    return;
+  }
+  frames++;
+  // frame 1 inclus: în headless pot rula puține cadre, iar HUD-ul să rămână
+  // cu textul inițial în captura de ecran
+  if (frames === 1 || (frames & 15) === 0) {
+    const cv = renderer.domElement;
+    hud.textContent =
+      'clădiri ' + buildings.length + ' · mesh-uri ' + meshCount +
+      ' · vârfuri ' + verts + ' · tris ' + Math.round(tris) +
+      ' · NaN ' + nanCount +
+      '\nconstruit în ' + buildMs.toFixed(0) + ' ms' + (night ? ' · NOAPTE' : '') +
+      '\ncanvas ' + cv.width + 'x' + cv.height +
+      ' · calls ' + renderer.info.render.calls +
+      ' · tris randate ' + renderer.info.render.triangles +
+      '\n' + pickInfo +
+      '\ncam ' + camera.position.toArray().map((v) => v.toFixed(1)).join(',');
+  }
+}
+renderer.setAnimationLoop(step);
+window.__detailReady = true;
+</script>
+</body>
+</html>

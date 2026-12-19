@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="ro">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pajura 3D · test vegetație</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #dfe8ee; }
+  canvas { display: block; }
+  #hud {
+    position: fixed; left: 10px; bottom: 10px; z-index: 10;
+    font: 12px/1.5 ui-monospace, monospace; color: #22303a;
+    background: rgba(255, 255, 255, 0.75); border-radius: 6px; padding: 6px 10px;
+    pointer-events: none; white-space: pre;
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="hud">se încarcă…</div>
+<script type="module">
+import * as THREE from 'three';
+import { createVegetation } from './vegetation.js';
+
+// hash flags: (none) or #street = eye level, #top = de sus,
+// #perf = câmp cu 5500+ copaci (test de viteză), #night = noapte
+
+// ------------------------------------------------------------------ renderer / scene
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(1);
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setClearColor('#dce8f2', 1);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.12;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.VSMShadowMap; // same as app.js
+document.body.appendChild(renderer.domElement);
+
+const HASH = location.hash.replace('#', '').split(',');
+const NIGHT = HASH.includes('night');
+const PERF = HASH.includes('perf');
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(NIGHT ? '#1a2230' : '#dfe9f2', PERF ? 400 : 220, PERF ? 2600 : 1600);
+
+const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.3, 6000);
+
+if (NIGHT) {
+  scene.add(new THREE.HemisphereLight('#31405c', '#1c2418', 0.5));
+  const moon = new THREE.DirectionalLight('#aebfe0', 0.5);
+  moon.position.set(-700, 1200, 500);
+  scene.add(moon);
+} else {
+  scene.add(new THREE.HemisphereLight('#cfe4f7', '#98a67c', 2.0));
+}
+const SUN_DIR = new THREE.Vector3(-0.55, 0.78, 0.42).normalize();
+const sun = new THREE.DirectionalLight(NIGHT ? '#aebfe0' : '#fff1d6', NIGHT ? 0.5 : 3.0);
+sun.position.copy(SUN_DIR).multiplyScalar(900);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.bias = -0.0002;
+sun.shadow.normalBias = 0.6;
+sun.shadow.blurSamples = 8;
+sun.shadow.radius = 2;
+const SHADOW_SPAN = PERF ? 420 : 220; // shadow camera follows the action
+Object.assign(sun.shadow.camera, {
+  left: -SHADOW_SPAN, right: SHADOW_SPAN, top: SHADOW_SPAN, bottom: -SHADOW_SPAN,
+  near: 100, far: 2200,
+});
+scene.add(sun);
+scene.add(sun.target);
+const fill = new THREE.DirectionalLight('#dfe9f4', NIGHT ? 0.1 : 0.55);
+fill.position.set(700, 500, -900);
+scene.add(fill);
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ------------------------------------------------------------------ ground + street
+
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(8000, 8000),
+  new THREE.MeshLambertMaterial({ color: NIGHT ? '#20291c' : '#7d9464' }) // iarbă
+);
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = -0.05;
+ground.receiveShadow = true;
+scene.add(ground);
+
+function flatStrip(x0, z0, x1, z1, width, y, color) {
+  const dx = x1 - x0, dz = z1 - z0;
+  const L = Math.hypot(dx, dz);
+  const g = new THREE.PlaneGeometry(width, L);
+  g.rotateX(-Math.PI / 2);
+  g.rotateY(Math.atan2(dx, dz));
+  const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ color }));
+  m.position.set((x0 + x1) / 2, y, (z0 + z1) / 2);
+  m.receiveShadow = true;
+  scene.add(m);
+  return m;
+}
+
+// street along Z from -260 to +260, 14 m wide (two lanes + parking),
+// pavements 3.5 m on each side — Strada Pajurei-ish
+const Z0 = -260, Z1 = 260;
+flatStrip(0, Z0, 0, Z1, 14, 0.0, NIGHT ? '#232830' : '#4d5157');            // asphalt
+flatStrip(-8.75, Z0, -8.75, Z1, 3.5, 0.06, NIGHT ? '#2a2e33' : '#9b9d99'); // pavement stânga
+flatStrip(8.75, Z0, 8.75, Z1, 3.5, 0.06, NIGHT ? '#2a2e33' : '#9b9d99');   // pavement dreapta
+
+// ------------------------------------------------------------------ vegetation
+
+const veg = createVegetation(THREE, {
+  sunDirection: SUN_DIR,
+  lodDistance: 260,
+  wind: 1,
+  night: NIGHT,
+});
+
+// deterministic RNG for the layout
+let s = 1234567;
+function rnd() {
+  s = (s * 1103515245 + 12345) & 0x7fffffff;
+  return s / 0x7fffffff;
+}
+
+const ROW_L = ['lime', 'plane', 'chestnut', 'lime', 'maple', 'birch'];
+const ROW_R = ['lime', 'birch', 'poplar', 'lime', 'plane', 'chestnut'];
+
+// rows on both pavements, ~10 m pitch, crowns overhang the road like in the
+// reference photo; occasional gaps and a few spruces
+for (let z = Z0 + 8; z < Z1 - 8; z += 9 + rnd() * 3) {
+  if (rnd() < 0.12) continue; // gap
+  const spL = ROW_L[(rnd() * ROW_L.length) | 0];
+  veg.addTree(-9.4 - rnd() * 1.0, z, {
+    species: rnd() < 0.06 ? 'spruce' : spL,
+    seed: (rnd() * 1e9) | 0,
+  });
+  if (rnd() < 0.12) continue;
+  const spR = ROW_R[(rnd() * ROW_R.length) | 0];
+  veg.addTree(9.4 + rnd() * 1.0, z + 4 + rnd() * 3, {
+    species: rnd() < 0.06 ? 'spruce' : spR,
+    seed: (rnd() * 1e9) | 0,
+  });
+}
+
+// a back row further out (buildings line would be there): bigger, older trees
+for (let z = Z0 + 14; z < Z1 - 14; z += 17 + rnd() * 6) {
+  veg.addTree(-18 - rnd() * 6, z, { species: 'chestnut', height: 17 + rnd() * 3, seed: (rnd() * 1e9) | 0 });
+  veg.addTree(19 + rnd() * 6, z + 8, { species: 'plane', height: 16 + rnd() * 3, seed: (rnd() * 1e9) | 0 });
+}
+
+// clipped hedges along the outer edge of the pavements, in ~14-24 m runs
+// with gaps (driveways / side streets), like the reference
+function hedgeRun(x, zStart, zEnd) {
+  const pts = [];
+  const steps = Math.max(2, Math.round((zEnd - zStart) / 6));
+  for (let i = 0; i <= steps; i++) {
+    pts.push([x + (rnd() - 0.5) * 0.15, zStart + ((zEnd - zStart) * i) / steps]);
+  }
+  veg.addHedge(pts);
+}
+for (let z = Z0 + 6; z < Z1 - 20; z += 22 + rnd() * 14) {
+  const len = 12 + rnd() * 12;
+  hedgeRun(-11.6, z, Math.min(z + len, Z1 - 6));
+  if (rnd() < 0.8) hedgeRun(11.6, z + 9, Math.min(z + 9 + len, Z1 - 6));
+}
+
+if (PERF) {
+  // 5500+ trees scattered around for the LOD/fps stress test
+  for (let i = 0; i < 5600; i++) {
+    const a = rnd() * Math.PI * 2;
+    const r = 60 + Math.sqrt(rnd()) * 900;
+    const keys = veg.species;
+    veg.addTree(Math.cos(a) * r, Math.sin(a) * r, {
+      species: keys[(rnd() * keys.length) | 0],
+      seed: (rnd() * 1e9) | 0,
+    });
+  }
+}
+
+const group = veg.build();
+scene.add(group);
+
+// ------------------------------------------------------------------ camera
+
+const TOP = HASH.includes('top');
+if (TOP) {
+  camera.position.set(70, 240, -180);
+  camera.lookAt(0, 0, 20);
+} else {
+  // eye level, looking down the street like the reference photo
+  camera.position.set(-1.5, 1.7, PERF ? -320 : -150);
+  camera.lookAt(1.5, 3.2, PERF ? 80 : 40);
+}
+
+// ------------------------------------------------------------------ loop
+
+const hud = document.getElementById('hud');
+const clock = new THREE.Clock();
+let frames = 0, lastHud = 0, acc = 0, readyFrames = 0;
+
+function step() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  veg.update(clock.elapsedTime, camera);
+  // shadow camera follows the point of interest
+  sun.target.position.set(camera.position.x, 0, Math.min(camera.position.z + 60, Z1));
+  sun.target.updateMatrixWorld();
+  renderer.render(scene, camera);
+  frames++;
+  acc += dt;
+  if (++readyFrames === 6) window.__vegReady = true;
+  const now = performance.now();
+  if (now - lastHud > 500) {
+    const c = veg.counts;
+    const fps = acc > 0 ? (frames / acc).toFixed(0) : '?';
+    hud.textContent =
+      't=' + clock.elapsedTime.toFixed(1) + ' s  ' + fps + ' fps  ' +
+      (frames * 1000 / Math.max(acc, 1e-6)).toFixed(1) + ' ms/cadru' +
+      '\ncopaci ' + c.trees + '  garduri vii ' + c.hedges +
+      '\n' + Object.entries(c.bySpecies).map(([k, v]) => k + ' ' + v).join(' · ');
+    lastHud = now;
+    frames = 0;
+    acc = 0;
+  }
+}
+renderer.setAnimationLoop(step);
+</script>
+</body>
+</html>

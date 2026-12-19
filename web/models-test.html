@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="ro">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pajura 3D · test modele</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #dfe8ee; }
+  canvas { display: block; }
+  #hud {
+    position: fixed; left: 10px; bottom: 10px; z-index: 10;
+    font: 12px/1.5 ui-monospace, monospace; color: #22303a;
+    background: rgba(255, 255, 255, 0.78); border-radius: 6px; padding: 6px 10px;
+    pointer-events: none; white-space: pre;
+  }
+  #hud.err { color: #7a1010; background: rgba(255, 235, 235, 0.9); }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="hud">se încarcă…</div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { createModels } from './models.js';
+
+// ------------------------------------------------------------------ error capture / HUD
+
+const hudEl = document.getElementById('hud');
+const errLines = [];
+window.__errors = errLines;
+function paintHud(lines) {
+  hudEl.textContent = lines.join('\n');
+  hudEl.classList.toggle('err', errLines.length > 0);
+}
+function reportError(msg) {
+  errLines.push(String(msg));
+  paintHud(['ERR: ' + errLines.length, ...errLines.slice(-4)]);
+}
+window.addEventListener('error', (e) => reportError(e.message));
+window.addEventListener('unhandledrejection', (e) => {
+  const r = e.reason;
+  reportError('rejection: ' + ((r && r.message) || r));
+});
+
+try {
+  main();
+} catch (err) {
+  reportError(err && err.stack || err);
+}
+
+function main() {
+
+// ------------------------------------------------------------------ renderer / scene
+
+const night = new URLSearchParams(location.search).has('night');
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const skyCol = night ? '#0a0f1e' : '#dfe8ee';
+renderer.setClearColor(skyCol, 1);
+scene.fog = new THREE.Fog(skyCol, night ? 70 : 110, night ? 240 : 320);
+
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.3, 600);
+camera.position.set(17, 8.5, 31);
+
+const hemi = new THREE.HemisphereLight(
+  night ? '#33406a' : '#eaf2ff', night ? '#12161f' : '#cfc4ae', night ? 0.55 : 1.7);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(night ? '#9fb4ff' : '#fff3e0', night ? 0.6 : 2.2);
+sun.position.set(26, 42, 18);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -34; sun.shadow.camera.right = 34;
+sun.shadow.camera.top = 34; sun.shadow.camera.bottom = -34;
+sun.shadow.camera.near = 5; sun.shadow.camera.far = 130;
+sun.shadow.bias = -0.0006;
+scene.add(sun);
+if (!night) {
+  const fillL = new THREE.DirectionalLight('#dde8f4', 0.7);
+  fillL.position.set(-30, 20, -25);
+  scene.add(fillL);
+}
+
+// ground + slabs under each row
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(220, 220),
+  new THREE.MeshLambertMaterial({ color: night ? '#3a4048' : '#d8dcda' })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = -0.02;
+ground.receiveShadow = true;
+scene.add(ground);
+
+function slab(w, d, x, z, col) {
+  const m = new THREE.Mesh(
+    new THREE.PlaneGeometry(w, d),
+    new THREE.MeshLambertMaterial({ color: night ? '#2e343d' : col })
+  );
+  m.rotation.x = -Math.PI / 2;
+  m.position.set(x, 0, z);
+  m.receiveShadow = true;
+  scene.add(m);
+}
+slab(26, 8, 0, 10, '#c6cbd0');     // cars row
+slab(26, 8, 0, 18.5, '#cdd2d6');   // LOD row
+slab(36, 23, 0, -8, '#c2c7cc');    // transit row
+slab(34, 10, 0, 24, '#cfc7ba');    // crowd plaza
+
+// labels
+function makeLabel(text) {
+  const c = document.createElement('canvas');
+  c.width = 512; c.height = 96;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = night ? 'rgba(10,14,22,0.8)' : 'rgba(16,20,26,0.72)';
+  const r = 26;
+  ctx.beginPath();
+  ctx.roundRect(6, 6, 500, 84, r);
+  ctx.fill();
+  ctx.fillStyle = '#f2f5f7';
+  ctx.font = '600 44px ui-sans-serif, system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, 256, 50);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const spr = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, toneMapped: false }));
+  spr.scale.set(3.1, 0.58, 1);
+  return spr;
+}
+
+// ------------------------------------------------------------------ models
+
+const models = createModels(THREE);
+window.__models = models;
+
+// deterministic RNG so the page looks the same on every load
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(20261218);
+const pick = (arr) => arr[Math.floor(rng() * arr.length) % arr.length];
+
+const IDENT = new THREE.Matrix4();
+const lightAnchors = [];   // head/tail meshes, toggled at night
+
+function addVehicle(group, x, z, v, tint, opts = {}) {
+  group.position.set(x, 0, z);
+  scene.add(group);
+
+  const paint = new THREE.InstancedMesh(v.paint, v.material, 1);
+  paint.setMatrixAt(0, IDENT);
+  paint.setColorAt(0, new THREE.Color(tint || '#c2c6ca'));
+  paint.instanceColor.needsUpdate = true;
+  paint.castShadow = true;
+  group.add(paint);
+
+  const trim = new THREE.InstancedMesh(v.trim, v.material, 1);
+  trim.setMatrixAt(0, IDENT);
+  trim.castShadow = true;
+  group.add(trim);
+
+  if (opts.lod) {
+    const lp = new THREE.InstancedMesh(v.lodPaint, v.material, 1);
+    lp.setMatrixAt(0, IDENT);
+    lp.setColorAt(0, new THREE.Color(tint || '#c2c6ca'));
+    lp.instanceColor.needsUpdate = true;
+    group.add(lp);
+    const lt = new THREE.InstancedMesh(v.lodTrim, v.material, 1);
+    lt.setMatrixAt(0, IDENT);
+    group.add(lt);
+  }
+
+  if (v.stripe && opts.stripe) {
+    const st = new THREE.InstancedMesh(v.stripe, v.material, 1);
+    st.setMatrixAt(0, IDENT);
+    st.setColorAt(0, new THREE.Color(opts.stripe));
+    st.instanceColor.needsUpdate = true;
+    group.add(st);
+  }
+
+  if (v.display) {
+    group.add(new THREE.Mesh(v.display.geometry, v.display.material));
+  }
+
+  // night-light anchors (same matrix as the vehicle; visible at night only)
+  const head = new THREE.Mesh(v.head, models.materials.lampHead);
+  const tail = new THREE.Mesh(v.tail, models.materials.lampTail);
+  head.visible = night;
+  tail.visible = night;
+  group.add(head, tail);
+  lightAnchors.push(head, tail);
+
+  return group;
+}
+
+// -- car row (z = 10): every style, Bucharest colour mix
+const carRowZ = 10;
+const carXs = [-7.5, -4.5, -1.5, 1.5, 4.5, 7.5];
+models.carStyles.forEach((style, i) => {
+  const v = models.car(style);
+  const tint = v.defaultColor || pick(models.colors.cars);
+  const g = new THREE.Group();
+  addVehicle(g, carXs[i], carRowZ, v, tint);
+  const lab = makeLabel(style);
+  lab.position.set(carXs[i], 2.2, carRowZ);
+  scene.add(lab);
+});
+
+// -- LOD row (z = 18.5): near vs far geometry for two styles
+const lodRowZ = 18.5;
+[['sedan', -5], ['van', 3]].forEach(([style, x]) => {
+  const v = models.car(style);
+  const tint = v.defaultColor || '#9ea3a8';
+  const gNear = new THREE.Group();
+  addVehicle(gNear, x - 1.6, lodRowZ, v, tint);
+  const gFar = new THREE.Group();
+  addVehicle(gFar, x + 1.6, lodRowZ, v, tint, { lod: true });
+  const labNear = makeLabel(style + ' · near');
+  labNear.position.set(x - 1.6, 2.2, lodRowZ);
+  const labFar = makeLabel(style + ' · far LOD');
+  labFar.position.set(x + 1.6, 2.2, lodRowZ);
+  scene.add(labNear, labFar);
+});
+
+// -- transit row (z = -8): bus, trolleybus, tram (18 m articulated)
+const transitRowZ = -8;
+const transitDefs = [
+  ['bus', -9, null, '#b9bec3'],
+  ['trolleybus', 0, pick(models.colors.trolleyStripes), '#ece8dd'],
+  ['tram', 9, pick(models.colors.tram), '#ffffff'],
+];
+for (const [kind, x, stripeCol, bodyTint] of transitDefs) {
+  const v = models[kind]();
+  const g = new THREE.Group();
+  addVehicle(g, x, transitRowZ, v, bodyTint, stripeCol ? { stripe: stripeCol } : {});
+  const lab = makeLabel(kind + ' (18 m)');
+  lab.position.set(x, 3.8, transitRowZ + 9);
+  scene.add(lab);
+}
+
+// ------------------------------------------------------------------ crowd (instanced, shader walk)
+
+const WALKERS = 170, STANDING = 60;
+const N = WALKERS + STANDING;
+const P = models.person();
+
+const people = [];
+for (let i = 0; i < N; i++) {
+  const walking = i < WALKERS;
+  const lane = [21.5, 23.5, 25.5][i % 3];
+  people.push({
+    walking,
+    x0: -14 + rng() * 28,
+    z: walking ? lane + (rng() - 0.5) * 0.9 : 21 + rng() * 5.5,
+    dir: (i % 2 === 0) ? 1 : -1,
+    speed: 1.15 + rng() * 0.5,
+    rotY: walking ? ((i % 2 === 0) ? Math.PI / 2 : -Math.PI / 2) : rng() * Math.PI * 2,
+    hasBag: rng() < 0.35,
+    phase: rng() * Math.PI * 2,
+    freq: 5.4 + rng() * 1.7,
+    scale: 0.9 + rng() * 0.2,
+  });
+}
+const bagOf = new Int16Array(N).fill(-1);
+let bagCount = 0;
+for (let i = 0; i < N; i++) if (people[i].hasBag) bagOf[i] = bagCount++;
+
+P.fill(N, (i, rec) => {
+  const p = people[i];
+  rec.phase = p.phase;
+  rec.freq = p.freq;
+  rec.move = p.walking ? 1 : 0;
+  rec.scale = p.scale;
+});
+
+const bodyMesh = new THREE.InstancedMesh(P.body.geometry, P.body.material, N);
+const headMesh = new THREE.InstancedMesh(P.head.geometry, P.head.material, N);
+const bagMesh = new THREE.InstancedMesh(P.bag.geometry, P.bag.material, Math.max(1, bagCount));
+for (const m of [bodyMesh, headMesh, bagMesh]) {
+  m.castShadow = true;
+  m.frustumCulled = false;   // instances move every frame
+  scene.add(m);
+}
+const shirtC = new THREE.Color(), skinC = new THREE.Color(), bagC = new THREE.Color();
+for (let i = 0; i < N; i++) {
+  bodyMesh.setColorAt(i, shirtC.set(pick(models.colors.shirts)));
+  headMesh.setColorAt(i, skinC.set(pick(models.colors.skins)));
+  if (people[i].hasBag) bagMesh.setColorAt(bagOf[i], bagC.set(pick(models.colors.bags)));
+}
+bodyMesh.instanceColor.needsUpdate = true;
+headMesh.instanceColor.needsUpdate = true;
+if (bagMesh.instanceColor) bagMesh.instanceColor.needsUpdate = true;
+
+const dummy = new THREE.Object3D();
+const SPAN = 28, X0 = -14;
+function updateCrowd(t) {
+  for (let i = 0; i < N; i++) {
+    const p = people[i];
+    let x = p.x0;
+    if (p.walking) {
+      x = p.x0 + p.dir * p.speed * t;
+      x = ((x - X0) % SPAN + SPAN) % SPAN + X0;
+    }
+    dummy.position.set(x, 0, p.z);
+    dummy.rotation.set(0, p.rotY, 0);
+    dummy.updateMatrix();
+    bodyMesh.setMatrixAt(i, dummy.matrix);
+    headMesh.setMatrixAt(i, dummy.matrix);
+    if (p.hasBag) bagMesh.setMatrixAt(bagOf[i], dummy.matrix);
+  }
+  bodyMesh.instanceMatrix.needsUpdate = true;
+  headMesh.instanceMatrix.needsUpdate = true;
+  bagMesh.instanceMatrix.needsUpdate = true;
+}
+
+// ------------------------------------------------------------------ controls / loop
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 1.2, 9);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.minDistance = 4;
+controls.maxDistance = 140;
+controls.maxPolarAngle = 1.52;
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+const clock = new THREE.Clock();
+let ready = false;
+
+renderer.setAnimationLoop(() => {
+  const t = clock.getElapsedTime();
+  models.update(t);          // syncs the walk-cycle uTime uniform
+  updateCrowd(t);
+  controls.update();
+  renderer.render(scene, camera);
+  if (!ready) {
+    ready = true;
+    const info = renderer.info.render;
+    paintHud([
+      (errLines.length ? 'ERR: ' + errLines.length : 'OK') +
+        '  models-test' + (night ? ' · night' : ''),
+      info.calls + ' draw calls, ' + info.triangles.toLocaleString() + ' tris',
+      N + ' people (instanced, shader walk), ' + models.carStyles.length + ' car styles',
+    ]);
+    window.__modelsReady = true;
+  }
+});
+
+} // main
+</script>
+</body>
+</html>

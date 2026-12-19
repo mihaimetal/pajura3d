@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="ro">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#eef3f7">
+<title>Pajura 3D · București</title>
+<meta name="claude:search" content="An interactive 3D map of the Pajura neighbourhood in Bucharest, built with three.js from OpenStreetMap data. Rotate and zoom the scene, click buildings to see their floors, height and address, and search for streets. The map has a light, map-style look with orange-roofed blocks and a red neighbourhood outline.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="app">
+  <div id="scene" aria-label="Vizualizare 3D"></div>
+
+  <header id="topbar">
+    <div class="brand">
+      <h1>Pajura <span>3D</span></h1>
+      <p>Cartierul Pajura · București</p>
+    </div>
+    <div id="search">
+      <svg class="search-ico" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+        <path d="M10.5 3a7.5 7.5 0 1 0 4.4 13.6l4.3 4.3 1.4-1.4-4.3-4.3A7.5 7.5 0 0 0 10.5 3zm0 2a5.5 5.5 0 1 1 0 11 5.5 5.5 0 0 1 0-11z"/>
+      </svg>
+      <input id="searchInput" type="search" placeholder="Caută străzi și clădiri…"
+             autocomplete="off" autocapitalize="off" spellcheck="false"
+             aria-label="Caută străzi și clădiri">
+      <div id="suggest" hidden></div>
+    </div>
+    <button id="nightBtn" type="button" aria-pressed="false"
+            title="Comută ziua / noaptea">Noapte</button>
+    <button id="trafficBtn" type="button" aria-pressed="true"
+            title="Arată/ascunde mașinile, pietonii și transportul">Trafic</button>
+    <button id="helpBtn" type="button" aria-label="Ajutor" aria-expanded="false">?</button>
+  </header>
+
+  <div id="helpPanel" hidden>
+    <h3>Cum navighezi</h3>
+    <ul>
+      <li><b>Mouse</b> — trage cu butonul stâng ca să rotești, cu cel drept ca să deplasezi, rotița pentru zoom.</li>
+      <li><b>Touch</b> — un deget trage pentru a deplasa; două degete rotesc și fac zoom.</li>
+      <li>Treci cu mouse-ul sau atinge o clădire / stradă pentru detalii.</li>
+      <li>Caută străzi și clădiri în caseta de sus și apasă Enter pentru a zbughi pe loc.</li>
+    </ul>
+    <p id="helpStats" class="muted"></p>
+    <p class="muted">Înălțimile marcate cu „estimată” sunt aproximări. Date: OpenStreetMap, licență ODbL.</p>
+  </div>
+
+  <aside id="infoCard" hidden aria-live="polite">
+    <button id="infoClose" type="button" aria-label="Închide">×</button>
+    <h2 id="infoTitle"></h2>
+    <p id="infoSub"></p>
+    <div id="infoRows"></div>
+  </aside>
+
+  <div id="statsChip" hidden></div>
+
+  <button id="compassBtn" type="button" title="Busolă — apasă pentru a privi spre nord"
+          aria-label="Busolă: apasă pentru a privi spre nord">
+    <span id="compassRose" aria-hidden="true">
+      <span class="c-n">N</span><span class="c-e">E</span><span class="c-s">S</span><span class="c-v">V</span>
+    </span>
+  </button>
+
+  <div id="coordLabel" hidden aria-hidden="true"></div>
+
+  <div id="attribution">
+    <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap contributors</a>
+  </div>
+
+  <div id="loading">
+    <div class="spinner" aria-hidden="true"></div>
+    <p id="loadText">Se încarcă datele…</p>
+    <div id="progress"><div id="progressBar"></div></div>
+  </div>
+
+  <div id="loadError" hidden>
+    <div class="errBox">
+      <h2>Ups, ceva nu a mers bine</h2>
+      <p id="loadErrorMsg"></p>
+      <button id="retryBtn" type="button">Încearcă din nou</button>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="app.js"></script>
+<script>
+// Sigurie: dacă modului app.js (sau CDN-ului) nu îi reușește încărcarea, afișăm o eroare lizibilă.
+window.__pajBooted = false;
+setTimeout(function () {
+  if (window.__pajBooted) return;
+  var l = document.getElementById('loading');
+  var e = document.getElementById('loadError');
+  var m = document.getElementById('loadErrorMsg');
+  if (l) l.hidden = true;
+  if (m) m.textContent = 'Biblioteca three.js nu a putut fi încărcată. Verifică conexiunea la rețea și reîncarcă pagina.';
+  if (e) e.hidden = false;
+}, 20000);
+</script>
+</body>
+</html>

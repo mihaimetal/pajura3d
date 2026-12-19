@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="ro">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pajura 3D · test fațade de bloc</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #dfe8ee; }
+  canvas { display: block; }
+  #hud {
+    position: fixed; left: 10px; bottom: 10px; z-index: 10;
+    font: 12px/1.5 ui-monospace, monospace; color: #22303a;
+    background: rgba(255, 255, 255, 0.78); border-radius: 6px; padding: 6px 10px;
+    pointer-events: none; white-space: pre;
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="hud">se încarcă…</div>
+<script type="module">
+import * as THREE from 'three';
+import { buildBlockFacades, isBlockOfFlats } from './facades.js';
+
+const Q = new URLSearchParams(location.search);
+const night = Q.has('night');
+const view = Q.get('view') || 'street';   // street | far
+
+// ------------------------------------------------------------------ renderer / scene
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(1);
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setClearColor(night ? '#101623' : '#cfe0ea', 1);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(night ? '#101623' : '#e2eaf0', 900, 5200);
+
+const camera = new THREE.PerspectiveCamera(58, window.innerWidth / window.innerHeight, 0.3, 12000);
+
+if (night) {
+  scene.add(new THREE.HemisphereLight('#39456b', '#1c1a17', 0.7));
+  const moon = new THREE.DirectionalLight('#a8bce0', 0.5);
+  moon.position.set(-600, 900, 400);
+  scene.add(moon);
+} else {
+  scene.add(new THREE.HemisphereLight('#eaf2ff', '#cfc4ae', 1.9));
+  const sun = new THREE.DirectionalLight('#fff3e0', 2.4);
+  sun.position.set(-800, 1400, 600);
+  scene.add(sun);
+  const fill = new THREE.DirectionalLight('#dde8f4', 0.8);
+  fill.position.set(700, 500, -900);
+  scene.add(fill);
+}
+
+// ground plan
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(16000, 16000),
+  new THREE.MeshLambertMaterial({ color: night ? '#2a2e28' : '#e4e7e1' })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = -0.05;
+scene.add(ground);
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ------------------------------------------------------------------ date
+
+async function fetchJson(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(res.status + ' ' + res.statusText);
+  return res.json();
+}
+
+const hud = document.getElementById('hud');
+let data;
+try {
+  data = await fetchJson('scene.json');
+} catch (e) {
+  data = await fetchJson('sample-scene.json');
+}
+
+const buildings = data.buildings || [];
+
+// ------------------------------------------------------------------ fațade de bloc
+
+const t0 = performance.now();
+const facades = buildBlockFacades(THREE, buildings, { night });
+const buildMs = performance.now() - t0;
+scene.add(facades.group);
+
+const nBlocks = buildings.filter(isBlockOfFlats).length;
+let tris = 0, verts = 0, meshCount = 0, nanCount = 0;
+facades.group.traverse((o) => {
+  if (o.isMesh && o.geometry) {
+    meshCount++;
+    const g = o.geometry;
+    verts += g.attributes.position.count;
+    tris += g.attributes.position.count / 3;
+    for (const name of ['position', 'normal', 'color']) {
+      const a = g.attributes[name];
+      if (!a) continue;
+      const arr = a.array;
+      for (let k = 0; k < arr.length; k++) {
+        if (!Number.isFinite(arr[k])) { nanCount++; break; }
+      }
+    }
+  }
+});
+
+// ------------------------------------------------------------------ cameră
+
+function ringCentroid(b) {
+  let x = 0, y = 0;
+  for (const p of b.ring) { x += p[0]; y += p[1]; }
+  return [x / b.ring.length, y / b.ring.length];
+}
+
+// clădirea-țintă: Bl. E9 (w162219160); fallback: blocul cu cei mai mulți vecini
+let focus = null;
+for (const b of buildings) {
+  if (b.id === 'w162219160') { focus = b; break; }
+}
+if (!focus) {
+  let bestN = -1;
+  buildings.forEach((b) => {
+    if (!isBlockOfFlats(b)) return;
+    const [cx, cy] = ringCentroid(b);
+    let n = 0;
+    for (const o of buildings) {
+      if (o === b || !o.ring || o.ring.length < 3) continue;
+      if (!isBlockOfFlats(o)) continue;
+      const [ox, oy] = ringCentroid(o);
+      if ((ox - cx) * (ox - cx) + (oy - cy) * (oy - cy) < 6400) n++;
+    }
+    if (n > bestN) { bestN = n; focus = b; }
+  });
+}
+
+function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+if (focus) {
+  const b = focus;
+  // cea mai lungă frontă
+  let best = 0, bestL = -1;
+  for (let k = 0; k < b.ring.length; k++) {
+    const p = b.ring[k], q = b.ring[(k + 1) % b.ring.length];
+    const L = Math.hypot(q[0] - p[0], q[1] - p[1]);
+    if (L > bestL) { bestL = L; best = k; }
+  }
+  const p = b.ring[best], q = b.ring[(best + 1) % b.ring.length];
+  const mx = (p[0] + q[0]) / 2, my = (p[1] + q[1]) / 2;
+  const L = Math.max(bestL, 1e-6);
+  const dx = (q[0] - p[0]) / L, dy = (q[1] - p[1]) / L;
+  // normală spre exterior: (dy,dx) în lume (X=x, Z=-y), verificată de la centroid
+  let nx = dy, nz = dx;
+  const [ccx, ccy] = ringCentroid(b);
+  if ((mx - ccx) * nx + (-(my - ccy)) * nz < 0) { nx = -nx; nz = -nz; }
+  const wx = mx, wz = -my;
+
+  if (view === 'far') {
+    // vedere de ansamblu: mai multe blocuri + tot E9
+    // direcția frontei în lume: (dx, -dy); normala: (nx, nz)
+    const ox = nx * 260 + dx * 190, oz = nz * 260 - dy * 190;
+    camera.position.set(wx + ox, 150, wz + oz);
+    camera.lookAt(wx - nx * 40, 8, wz - nz * 40);
+  } else {
+    // vedere de stradă, la înălțimea ochilor: alege printre direcțiile din
+    //conul de ±57° langă normala frontă pe cea cu cel mai mult spațiu liber
+    const base = Math.atan2(nz, nx);
+    let bestC = null;
+    for (let a = -1.0; a <= 1.001; a += 0.25) {
+      const ang = base + a;
+      const px = wx + Math.cos(ang) * 95, pz = wz + Math.sin(ang) * 95;
+      let minD = 1e9;
+      for (const o of buildings) {
+        if (o === b || !o.ring) continue;
+        for (const pt of o.ring) {
+          const d = Math.hypot(pt[0] - px, -pt[1] - pz);
+          if (d < minD) minD = d;
+        }
+        if (minD < 20) break;
+      }
+      if (!bestC || minD > bestC.minD) bestC = { px, pz, minD };
+    }
+    camera.position.set(bestC.px, 1.7, bestC.pz);
+    camera.lookAt(wx, 12.5, wz);
+  }
+} else {
+  camera.position.set(60, 50, 120);
+  camera.lookAt(0, 0, 0);
+}
+
+// ------------------------------------------------------------------ test pick
+
+const raycaster = new THREE.Raycaster();
+let pickInfo = 'pick: (nesincronizat)';
+function doPickTest() {
+  camera.updateMatrixWorld(true);
+  const pts = [[0, 0], [-0.45, 0.15], [0.45, 0.15], [-0.45, -0.25], [0.45, -0.25],
+    [0, 0.45], [0, -0.45], [-0.8, 0], [0.8, 0]];
+  const out = [];
+  let hits = 0;
+  for (const [x, y] of pts) {
+    raycaster.setFromCamera(new THREE.Vector2(x, y), camera);
+    const hs = raycaster.intersectObjects(facades.group.children, false);
+    if (!hs.length) { out.push('—'); continue; }
+    hits++;
+    const idx = facades.pick(hs[0]);
+    const b = idx >= 0 ? buildings[idx] : null;
+    out.push(idx + (b && b.name ? '„' + b.name + '”' : '') + '@' + hs[0].distance.toFixed(0));
+  }
+  pickInfo = 'pick ' + hits + '/9: ' + out.join(' ') +
+    '\nfocal: ' + (focus ? '„' + (focus.name || focus.id) + '” h=' + focus.h +
+      ' levels=' + focus.levels : '?');
+}
+doPickTest();
+
+// ------------------------------------------------------------------ buclă
+
+let frames = 0;
+function step() {
+  try {
+    renderer.render(scene, camera);
+  } catch (e) {
+    hud.textContent = 'ERR: ' + (e && e.stack ? e.stack.split('\n').slice(0, 3).join(' | ') : e);
+    return;
+  }
+  frames++;
+  if (frames === 1 || (frames & 15) === 0) {
+    hud.textContent =
+      'blocuri ' + nBlocks + '/' + buildings.length + ' · mesh-uri ' + meshCount +
+      ' · vârfuri ' + verts + ' · tris ' + Math.round(tris) + ' · NaN ' + nanCount +
+      '\nconstruit în ' + buildMs.toFixed(0) + ' ms' + (night ? ' · NOAPTE' : '') +
+      ' · view=' + view +
+      '\ncalls ' + renderer.info.render.calls +
+      ' · tris randate ' + renderer.info.render.triangles +
+      '\n' + pickInfo +
+      '\ncam ' + camera.position.toArray().map((v) => v.toFixed(1)).join(',');
+    window.__pajPerf = { buildMs: +buildMs.toFixed(1), tris: Math.round(tris), calls: renderer.info.render.calls };
+  }
+}
+renderer.setAnimationLoop(step);
+window.__facadesReady = true;
+</script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+{
+  "w162219173": {"levels": 9, "note": "Bl. D9, 9 etaje (local knowledge)"},
+  "transitLoops": {
+    "86": ["w23695025", "w472226192", "w451339936", "w451344352"]
+  }
+}

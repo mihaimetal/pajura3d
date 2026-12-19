@@ -1,0 +1,40 @@
+{
+  "origin": { "lat": 44.48038, "lon": 26.05087 },
+  "attribution": "© OpenStreetMap contributors, ODbL (sample scene for viewer testing)",
+  "stats": {
+    "boundary": 1,
+    "buildings": 6,
+    "roads": 3,
+    "rails": 1,
+    "areas": 3,
+    "est_heights": 2,
+    "bbox": [-190, -190, 190, 190]
+  },
+  "boundary": [
+    [-180, -180],
+    [180, -180],
+    [180, 180],
+    [-180, 180]
+  ],
+  "buildings": [
+    { "id": "s1", "ring": [[-150, -150], [-90, -150], [-90, -110], [-150, -110]], "holes": [], "h": 22, "minH": 0, "type": "apartments", "levels": 6, "est": false, "name": "Bloc model 1", "addr": "Str. Modelului 1" },
+    { "id": "s2", "ring": [[-60, -150], [-10, -150], [-10, -95], [-60, -95]], "holes": [], "h": 14, "minH": 0, "type": "residential", "levels": 3, "est": true },
+    { "id": "s3", "ring": [[30, -140], [120, -140], [120, -60], [30, -60]], "holes": [[[60, -120], [60, -90], [90, -90], [90, -120]]], "h": 30, "minH": 0, "type": "office", "levels": 8, "est": false, "name": "Curte cu interior" },
+    { "id": "s4", "ring": [[-160, -20], [-120, -20], [-120, 30], [-160, 30]], "holes": [], "h": 9, "minH": 0, "type": "school", "levels": 2, "est": false, "name": "Școala Model" },
+    { "id": "s5", "ring": [[-80, 20], [40, 20], [40, 90], [-80, 90]], "holes": [], "h": 78, "minH": 5.5, "type": "apartments", "levels": 20, "est": true, "name": "Turn model" },
+    { "id": "s6", "ring": [[80, 60], [150, 60], [150, 150], [80, 150]], "holes": [], "h": 12, "minH": 0, "type": "church", "levels": 1, "est": false, "name": "Biserica model" }
+  ],
+  "roads": [
+    { "id": "r1", "pts": [[-180, -75], [180, -75]], "kind": "primary", "w": 14, "name": "Șosea Modelului" },
+    { "id": "r2", "pts": [[0, -180], [0, 180]], "kind": "residential", "w": 8, "name": "Strada Exemplu" },
+    { "id": "r3", "pts": [[-180, 110], [40, 110], [40, 30], [180, 30]], "kind": "service", "w": 5 }
+  ],
+  "rails": [
+    { "id": "t1", "pts": [[-180, 165], [180, 165]], "kind": "tram" }
+  ],
+  "areas": [
+    { "id": "a1", "ring": [[-180, -180], [-15, -180], [-15, -160], [-180, -160]], "cat": "park", "name": "Parcul de probă" },
+    { "id": "a2", "ring": [[120, -30], [180, -30], [180, 20], [120, 20]], "cat": "water" },
+    { "id": "a3", "ring": [[-110, 120], [-20, 120], [-20, 170], [-110, 170]], "cat": "pitch" }
+  ]
+}

@@ -1,0 +1,9 @@
+# headless Chrome profiles, probes and scratch screenshots made by the agents
+.shots/h/
+.shots/chrome*/
+.shots/probe*
+# Google Street View screenshot: reference for local comparison only, not ours to publish
+.shots/ref/real-*.png
+__pycache__/
+*.pyc
+.DS_Store
