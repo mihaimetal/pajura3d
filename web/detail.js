@@ -255,6 +255,36 @@ export function buildDetailedBuildings(THREE, buildings, opts = {}) {
 
   function uvXZ(p) { return [p[0] / ROOF_TILE, p[2] / ROOF_TILE]; }
 
+  // Test punct-în-policigon (ray casting), în coordonatele de date [x, y].
+  function pointInRing(pt, ring) {
+    let inside = false;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const xi = ring[i][0], yi = ring[i][1], xj = ring[j][0], yj = ring[j][1];
+      if ((yi > pt[1]) !== (yj > pt[1]) &&
+          pt[0] < ((xj - xi) * (pt[1] - yi)) / (yj - yi) + xi) inside = !inside;
+    }
+    return inside;
+  }
+
+  // Coloană rotundă low-poly (8 fețe) de la y0 la y1 — coloane sub console.
+  function column(bk, cx, cz, r, y0, y1, col, bi) {
+    const segs = 8;
+    for (let s = 0; s < segs; s++) {
+      const a0 = (s / segs) * Math.PI * 2, a1 = ((s + 1) / segs) * Math.PI * 2;
+      const x0 = cx + Math.cos(a0) * r, z0 = cz + Math.sin(a0) * r;
+      const x1 = cx + Math.cos(a1) * r, z1 = cz + Math.sin(a1) * r;
+      const mx = (Math.cos(a0) + Math.cos(a1)) / 2, mz = (Math.sin(a0) + Math.sin(a1)) / 2;
+      quad(bk, [x0, y0, z0], [x1, y0, z1], [x1, y1, z1], [x0, y1, z0], [mx, 0, mz], col, bi);
+    }
+  }
+
+  // Triunghi orizontal cu normala în jos (-Y), indiferent de ordinea colțurilor.
+  function triDown(bk, a, b, c, col, bi) {
+    const ny = (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]);
+    if (ny >= 0) tri(bk, a, c, b, [0, -1, 0], col, bi);
+    else tri(bk, a, b, c, [0, -1, 0], col, bi);
+  }
+
   function bucketGeometry(bk, name) {
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(bk.pos), 3));
@@ -522,6 +552,219 @@ export function buildDetailedBuildings(THREE, buildings, opts = {}) {
     }
   }
 
+  // ------------------------------------------------------------------ pavilion
+
+  // Pavilion comercial (retail/commercial joase). Geometria intră în gălețile
+  // existente (aBuilding = indexul clădirii); tablele de magazin devin mesh-uri
+  // proprii (textură cu numele), colectate în signMeshes și adăugate în group
+  // după buclă, ca pick() și dispose() să le acopere.
+  const signMeshes = [];
+  const signTextures = [];
+  const PAV_WALL_COLORS = ['#e5e0d5', '#dcd7cc', '#e8e4db', '#d6d2c9', '#e0dbd2'];
+  const SIGN_COLORS = ['#a3271e', '#1f5c8c', '#2e6b34', '#b07918', '#6d3a70', '#8c2f3f', '#20646a'];
+
+  function buildPavilion(ring, edges, seed, bi, y0, wallH) {
+    const pavH = clamp(wallH, 3.4, 4.5);
+    const CANOPY = 2.5;          // consola peste trotuar
+    const slabT = 0.75;          // grosimea tablei acoperiș/consolei (banda fasciei)
+    const fasciaY0 = pavH - slabT;
+
+    // tencuială off-white/gri vecheluită pe fascie și pereți
+    const wallCol = colorOf(PAV_WALL_COLORS[seed % PAV_WALL_COLORS.length],
+      0.95 + 0.09 * h2(seed, 2)).clone();
+    const soffitCol = wallCol.clone().multiplyScalar(0.86);
+    const roofTopCol = colorOf('#b6b1a5', 0.95 + 0.1 * h2(seed, 4)).clone();
+    const colCol = colorOf('#c9c5bc', 0.95 + 0.1 * h2(seed, 5)).clone();
+
+    // fronturile cu fața la stradă: cel mai apropiat eșantion de drum (centrul
+    // benzii) la < 20 m — inclusiv frontul de la colț, care privește peste
+    // trotuar+bandă de verde la axul străzii (ex. pavilionul de pe Pajurei)
+    const roadPts = Array.isArray(opts.roadPts) ? opts.roadPts : [];
+    const streetFacing = edges.map((e) => {
+      const mx = (e.x0 + e.x1) / 2, mz = (e.z0 + e.z1) / 2;
+      for (let k = 0; k < roadPts.length; k += 2) {
+        const dx = roadPts[k] - mx, dz = roadPts[k + 1] - mz;
+        if (dx * dx + dz * dz < 400) return true;
+      }
+      return false;
+    });
+
+    // ---- inel exterior al consolei: offset miter al amprentei cu CANOPY
+    const n = ring.length;
+    const wp = ring.map((p) => [p[0], -p[1]]);
+    const ccw = signedArea2(wp) >= 0;
+    const nrm = [];
+    for (let k = 0; k < n; k++) {
+      const p = wp[k], q = wp[(k + 1) % n];
+      const dx = q[0] - p[0], dz = q[1] - p[1];
+      const L = Math.hypot(dx, dz) || 1e-6;
+      let nx = dz / L, nz = -dx / L;
+      if (!ccw) { nx = -nx; nz = -nz; }
+      nrm.push([nx, nz]);
+    }
+    const off = [];
+    for (let k = 0; k < n; k++) {
+      const n1 = nrm[(k - 1 + n) % n], n2 = nrm[k];
+      const dot = n1[0] * n2[0] + n1[1] * n2[1];
+      const t = Math.min(CANOPY / Math.max(0.3, 1 + dot), CANOPY * 2.2);
+      off.push([wp[k][0] + (n1[0] + n2[0]) * t, wp[k][1] + (n1[1] + n2[1]) * t]);
+    }
+
+    // ---- tabla consolei: față (marginea acoperișului) sus, dedesupt (sofit)
+    let cxSum = 0, czSum = 0;
+    for (const p of off) { cxSum += p[0]; czSum += p[1]; }
+    const ccx = cxSum / n, ccz = czSum / n;
+    let faces = null;
+    try {
+      faces = THREE.ShapeUtils.triangulateShape(
+        off.map((p) => new THREE.Vector2(p[0], p[1])), []);
+    } catch (e) { faces = null; }
+    if (faces) {
+      for (const f of faces) {
+        const A = off[f[0]], B = off[f[1]], C = off[f[2]];
+        if (!A || !B || !C) continue;
+        triUp(bDet, [A[0], pavH, A[1]], [B[0], pavH, B[1]], [C[0], pavH, C[1]], roofTopCol, bi);
+        triDown(bDet, [A[0], fasciaY0, A[1]], [B[0], fasciaY0, B[1]], [C[0], fasciaY0, C[1]], soffitCol, bi);
+      }
+    } else {
+      // fallback: ventil din centru
+      for (let k = 0; k < n; k++) {
+        const A = off[k], B = off[(k + 1) % n];
+        triUp(bDet, [ccx, pavH, ccz], [A[0], pavH, A[1]], [B[0], pavH, B[1]], roofTopCol, bi);
+        triDown(bDet, [ccx, fasciaY0, ccz], [A[0], fasciaY0, A[1]], [B[0], fasciaY0, B[1]], soffitCol, bi);
+      }
+    }
+
+    // ---- fațada consolei (banda verticală exterioară), tencuială vecheluită
+    for (let k = 0; k < n; k++) {
+      const a = off[k], b = off[(k + 1) % n];
+      const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      if (L < 0.05) continue;
+      const nn = nrm[k];
+      const fc = colorOf('#d9d4c9', 0.86 + 0.16 * h2(seed + bi * 7, k * 13 + 1));
+      const t = FACADE_TILE;
+      quad(bWall,
+        [a[0], fasciaY0, a[1]], [b[0], fasciaY0, b[1]], [b[0], pavH, b[1]], [a[0], pavH, a[1]],
+        [nn[0], 0, nn[1]], fc, bi,
+        [[0, fasciaY0 / t], [L / t, fasciaY0 / t], [L / t, pavH / t], [0, pavH / t]]);
+    }
+
+    // ---- pereți + vitrină lungă întunecată, anvelope la ~2,5 m
+    function band(e, ya, yb2, col, uOff) {
+      if (yb2 - ya < 0.02) return;
+      const t = FACADE_TILE;
+      quad(bWall,
+        [e.x0, ya, e.z0], [e.x1, ya, e.z1], [e.x1, yb2, e.z1], [e.x0, yb2, e.z0],
+        [e.nx, 0, e.nz], col, bi,
+        [[uOff / t, ya / t], [(uOff + e.L) / t, ya / t],
+         [(uOff + e.L) / t, yb2 / t], [uOff / t, yb2 / t]]);
+    }
+    let uAcc = 0;
+    const gY0 = y0 + 0.12, gY1 = fasciaY0 - 0.18;
+    const mcx = (e2) => e2.x0 + e2.dx * e2.L / 2;
+    for (let k = 0; k < edges.length; k++) {
+      const e = edges[k];
+      band(e, y0, fasciaY0, wallCol, uAcc);
+      const nPan = Math.max(1, Math.round(e.L / 2.5));
+      const margin = Math.min(0.9, e.L / (2 * nPan));
+      const usable = e.L - 2 * margin;
+      for (let k2 = 0; k2 < nPan; k2++) {
+        const t = nPan === 1 ? e.L / 2 : margin + (usable * (k2 + 0.5)) / nPan;
+        const px = e.x0 + e.dx * t, pz = e.z0 + e.dz * t;
+        const pw = usable / nPan - 0.12;
+        _c.set('#3c4854');
+        _c.multiplyScalar(0.82 + 0.36 * h2(seed + bi * 131, k2 * 11));
+        windowQuad(bDet, px, pz, e.dx, e.dz, e.nx, e.nz, pw, gY0, gY1, bi, 0.04, _c);
+        if (night && h2(seed + bi * 131, k2 * 57 + 13) < 0.5) {
+          _c.set('#ffffff');
+          windowQuad(bLit, px, pz, e.dx, e.dz, e.nx, e.nz, pw * 0.94,
+            gY0 + 0.12, gY1 - 0.1, bi, 0.07, _c);
+        }
+      }
+      // anvelope verticale + șine sus/jos
+      _c.set('#1d2329');
+      for (let k2 = 0; k2 <= nPan; k2++) {
+        const t = margin + (usable * k2) / nPan;
+        orientedBox(bDet, e.x0 + e.dx * t, e.z0 + e.dz * t, e.dx, e.dz, e.nx, e.nz,
+          0.06, 0.09, gY0 - 0.05, gY1 + 0.05, _c, bi);
+      }
+      _c.set('#242a31');
+      orientedBox(bDet, mcx(e), e.z0 + e.dz * e.L / 2, e.dx, e.dz, e.nx, e.nz,
+        Math.max(e.L / 2 - 0.1, 0.3), 0.08, gY0 - 0.14, gY0 + 0.02, _c, bi);
+      orientedBox(bDet, mcx(e), e.z0 + e.dz * e.L / 2, e.dx, e.dz, e.nx, e.nz,
+        Math.max(e.L / 2 - 0.1, 0.3), 0.08, gY1 - 0.02, gY1 + 0.14, _c, bi);
+      // coloane rotunjiri sub muchia consolei, la ~5 m, pe fronturile la stradă
+      if (streetFacing[k]) {
+        const nCol = Math.max(2, Math.round(e.L / 5));
+        for (let c2 = 0; c2 < nCol; c2++) {
+          const t = (e.L * (c2 + 0.5)) / nCol;
+          column(bDet,
+            e.x0 + e.dx * t + e.nx * (CANOPY - 0.45),
+            e.z0 + e.dz * t + e.nz * (CANOPY - 0.45),
+            0.13, y0, fasciaY0, colCol, bi);
+        }
+      }
+      uAcc += e.L;
+    }
+
+    // ---- table de magazin pe fațada consolei, pe fronturile la stradă
+    const pois = Array.isArray(opts.pois) ? opts.pois : [];
+    const inside = pois.filter((p) => p && Array.isArray(p.p) && pointInRing(p.p, ring));
+    const streetEdges = [];
+    for (let k = 0; k < edges.length; k++) {
+      if (streetFacing[k] && edges[k].L > 6) streetEdges.push(edges[k]);
+    }
+    streetEdges.sort((a, b) => b.L - a.L);
+    const nSigns = Math.min(streetEdges.length, 2);
+    for (let s2 = 0; s2 < nSigns; s2++) {
+      const e = streetEdges[s2];
+      // cu un singur POI în amprentă, numele se repetă pe ambele fronturi la
+      // stradă, în aceeași culoare (lanțuri comerciale își repeta tabla pe
+      // toate fețele); cu mai multe POI, fiecare front își are tabla lui
+      const poi = inside.length ? inside[s2 % inside.length] : null;
+      const hex = SIGN_COLORS[(seed + (inside.length > 1 ? s2 * 3 : 0)) % SIGN_COLORS.length];
+      const name = poi && poi.name ? String(poi.name) : '';
+      const len = Math.min(e.L * 0.55, 7);
+      const cxx = e.x0 + e.dx * e.L / 2, czz = e.z0 + e.dz * e.L / 2;
+      // corpul tablei, ieșind puțin din fața consolei
+      _c.set(hex);
+      orientedBox(bDet, cxx + e.nx * CANOPY, czz + e.nz * CANOPY, e.dx, e.dz,
+        e.nx, e.nz, len / 2, 0.06, fasciaY0 + 0.08, pavH - 0.08, _c, bi);
+      // fața cu text (canvas), ca mesh propriu cu aBuilding pt. pick();
+      // canvasul păstrează aspectul tablei ca textul să nu se întindă
+      const pw = len * 0.96, ph = 0.46;
+      const cw = 512, ch = Math.max(28, Math.round((512 * ph) / pw));
+      const tex = canvasTexture(cw, ch, (g, w, h) => {
+        g.fillStyle = hex;
+        g.fillRect(0, 0, w, h);
+        g.fillStyle = 'rgba(255,255,255,0.16)';
+        g.fillRect(0, 0, w, Math.max(2, h * 0.07));
+        g.fillStyle = 'rgba(0,0,0,0.20)';
+        g.fillRect(0, h - Math.max(2, h * 0.07), w, Math.max(2, h * 0.07));
+        if (name) {
+          g.fillStyle = '#f5f2ea';
+          g.font = '700 ' + Math.round(h * 0.52) + 'px system-ui, sans-serif';
+          g.textAlign = 'center';
+          g.textBaseline = 'middle';
+          let txt = name;
+          while (txt.length > 2 && g.measureText(txt).width > w - 30) txt = txt.slice(0, -2) + '…';
+          g.fillText(txt, w / 2, h / 2 + h * 0.04);
+        }
+      }, true);
+      signTextures.push(tex);
+      const pg = new THREE.PlaneGeometry(pw, ph);
+      pg.setAttribute('aBuilding',
+        new THREE.BufferAttribute(new Float32Array(pg.attributes.position.count).fill(bi), 1));
+      const pm = new THREE.MeshLambertMaterial({ map: tex, side: THREE.DoubleSide });
+      const pmesh = new THREE.Mesh(pg, pm);
+      pmesh.name = 'pavilion-sign';
+      pmesh.userData.isDetail = true;
+      pmesh.position.set(cxx + e.nx * (CANOPY + 0.08), fasciaY0 + slabT / 2, czz + e.nz * (CANOPY + 0.08));
+      pmesh.rotation.y = Math.atan2(e.nx, e.nz);
+      signMeshes.push(pmesh);
+    }
+  }
+
   // ------------------------------------------------------------------ clădiri
 
   // Optional `opts.skip(b, i)` predicate: buildings it returns true for emit no
@@ -608,6 +851,18 @@ export function buildDetailedBuildings(THREE, buildings, opts = {}) {
 
     const edges = wallEdges(ring, true);
     const holeEdges = holes.length ? holes.reduce((acc, h) => acc.concat(wallEdges(h, false)), []) : [];
+
+    // ---- pavilion comercial (retail/commercial joase): ~4,5 m înălțime,
+    // acoperiș plat a cărui margine ieșe ~2,5 m ca consola (canopy) peste
+    // trotuarul fronturilor cu fața la stradă, coloane rotunjiri sub muchia
+    // consolei, vitrină lungă întunecată cu anvelope la ~2,5 m și table de
+    // magazin colorate pe fațada consolei. Înlocuiește integral traseul clădirii
+    // standard (pereți pe etaje + ferestre + acoperiș), păstrând indexul aBuilding.
+    const isPavilion = (type === 'retail' || type === 'commercial') && wallH <= 9.5;
+    if (isPavilion) {
+      buildPavilion(ring, edges, seed, i, y0, wallH);
+      continue;
+    }
 
     // ---- o bandă de zid (un etaj, un perete), cu uv în metri / FACADE_TILE
     function wallBand(e, ya, yb2, col, uOff) {
@@ -837,6 +1092,14 @@ export function buildDetailedBuildings(THREE, buildings, opts = {}) {
   addMesh(bGlass, 'bld-glass', glassMat);
   if (night) addMesh(bLit, 'bld-lit', litMat);
 
+  // tablele de pavilion: mesh-uri proprii în group (pick + highlight prin
+  // aBuilding; culorile de highlight le sar peste pentru că nu au vertex-color)
+  for (const m of signMeshes) {
+    group.add(m);
+    geometries.push(m.geometry);
+    materials.push(m.material);
+  }
+
   // ------------------------------------------------------------------ pick
   // intersection = obiect de la Raycaster (are .object și .face); întoarce
   // indexul clădirii sau -1.
@@ -853,6 +1116,7 @@ export function buildDetailedBuildings(THREE, buildings, opts = {}) {
   function dispose() {
     for (const g of geometries) g.dispose();
     for (const m of materials) m.dispose();
+    for (const t of signTextures) t.dispose();
     facadeTex.dispose();
     roofTex.dispose();
     glassTex.dispose();

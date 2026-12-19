@@ -97,6 +97,7 @@ export function createSurfaces(THREE, opts = {}) {
 
   const lerp = (a, b, t) => a + (b - a) * t;
   const clamp255 = (v) => v < 0 ? 0 : v > 255 ? 255 : v;
+  const clamp01 = (v) => v < 0 ? 0 : v > 1 ? 1 : v;
 
   // ------------------------------------------------------------- iarbă
   // tile 24 m; verde cu pete mai galbene/mai închise + speckle fin
@@ -130,6 +131,8 @@ export function createSurfaces(THREE, opts = {}) {
       const p = patch(u, v);
       let rr = base[0] + nn * 18, gg = base[1] + nn * 18, bb = base[2] + nn * 19;
       if (p > 0.66) { const t = Math.min(1, (p - 0.66) / 0.34) * 0.5; rr = lerp(rr, base[0] + 16, t); gg = lerp(gg, base[1] + 15, t); bb = lerp(bb, base[2] + 14, t); }
+      // pete de uzură mai închise (asfalt reformare/zone rulate), discrete
+      if (p < 0.30) { const t = ((0.30 - p) / 0.30) * 0.4; rr = lerp(rr, base[0] - 9, t); gg = lerp(gg, base[1] - 9, t); bb = lerp(bb, base[2] - 9, t); }
       const s = speck[y * w + x];
       return [clamp255(rr + s), clamp255(gg + s), clamp255(bb + s * 1.1)];
     });
@@ -154,7 +157,7 @@ export function createSurfaces(THREE, opts = {}) {
   // asfalt major: + marcaje (bandă centrală întreruptă + linii de bord),
   // desenat în spațiul normalized-v (v = 0..1 pe lățimea străzii)
   function drawAsphaltMajor(ctx, w, h) {
-    asphaltPixels(ctx, w, h, [72, 75, 80], 21, 9, 1);
+    asphaltPixels(ctx, w, h, [62, 65, 70], 21, 9, 1);
     const wear = fbm3(77, 16);
     // bandă centrală: dash 3 m din 9 m (tilul orizontal = 9 m)
     const dashW = Math.round(w * (3 / 9));
@@ -173,7 +176,7 @@ export function createSurfaces(THREE, opts = {}) {
 
   // asfalt minor (rezidențial/local): doar uzură + pete, fără marcaje
   function drawAsphaltMinor(ctx, w, h) {
-    asphaltPixels(ctx, w, h, [78, 80, 84], 43, 12, 1);
+    asphaltPixels(ctx, w, h, [69, 71, 76], 43, 12, 1);
   }
 
   // asfalt service/construcții: mai pământos, gropițe
@@ -218,12 +221,55 @@ export function createSurfaces(THREE, opts = {}) {
 
   // parcare: asfalt + linii albe de locuri (tile 5 m: 2 locuri × 5 m adâncime)
   function drawParking(ctx, w, h) {
-    asphaltPixels(ctx, w, h, [66, 68, 72], 101, 5, 5);
+    asphaltPixels(ctx, w, h, [59, 61, 66], 101, 5, 5);
     ctx.fillStyle = 'rgba(222, 222, 212, 0.88)';
     const lw = Math.max(2, Math.round(w * 0.022)); // ~0.11 m
     ctx.fillRect(0, 0, lw, h);                       // divizor la seamă
     ctx.fillRect(Math.round(w / 2) - lw / 2, 0, lw, h); // divizor mijloc (2.5 m)
     ctx.fillRect(0, 0, w, lw);                       // linia rândului
+  }
+
+  // pavajul de la stații (baia roșie de autobus din fotografii): asfalt închis
+  // cu vopsea teracota atenuată, uzată — pete de asfalt prin vopsea, urme de
+  // cauciuc și margini șterse
+  function drawStopPad(ctx, w, h) {
+    asphaltPixels(ctx, w, h, [60, 62, 66], 171, 6, 6);
+    const wear = fbm3(173, 8);
+    const wear2 = fbm3(177, 5);
+    // strat de vopsea pe un canvas separat, cu alfa de uzură, compus peste
+    const off = document.createElement('canvas');
+    off.width = w; off.height = h;
+    const oc = off.getContext('2d');
+    const img = oc.createImageData(w, h);
+    const d = img.data;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const u = x / w, v = y / h;
+        // vopsea teracota atenuată; uzura lasă asfaltul prin
+        const n1 = wear(u, v), n2 = wear2(u * 2 % 1, v * 2 % 1);
+        let a = 0.82 * clamp01((n1 - 0.34) / 0.3) * (0.55 + 0.45 * n2);
+        // benzile de rulare (urme de cauciuc) mai șterse
+        const track = Math.exp(-Math.pow((v - 0.32) / 0.13, 2)) +
+          Math.exp(-Math.pow((v - 0.68) / 0.13, 2));
+        a *= 1 - 0.45 * Math.min(1, track);
+        // marginile de-a lungul benzii (v) mai șterse
+        a *= 0.55 + 0.45 * Math.sin(Math.PI * clamp01(v * 1.15 - 0.07));
+        const i = (y * w + x) * 4;
+        // teracota atenuată, cu variație fină
+        const tint = 0.9 + 0.2 * n2;
+        d[i] = clamp255(152 * tint); d[i + 1] = clamp255(74 * tint);
+        d[i + 2] = clamp255(58 * tint); d[i + 3] = clamp255(a * 255);
+      }
+    }
+    oc.putImageData(img, 0, 0);
+    ctx.drawImage(off, 0, 0);
+    // reflexii/albii șterse rare (vopsea veche care se cojește)
+    const r = rng(179);
+    ctx.fillStyle = 'rgba(196, 190, 178, 0.16)';
+    for (let k = 0; k < 26; k++) {
+      const x = r() * w, y = r() * h, rad = 1 + r() * 3;
+      ctx.beginPath(); ctx.ellipse(x, y, rad, rad * (0.5 + r()), r() * 3, 0, 7); ctx.fill();
+    }
   }
 
   // beton (curți industriale/comerciale/shcoli): plăci cu dilatații + pete
@@ -286,6 +332,9 @@ export function createSurfaces(THREE, opts = {}) {
   const padAsphalt = makeTex(128, 128, (c, w, h) => asphaltPixels(c, w, h, [60, 63, 68], 151, 6, 6), 'pad');
   padAsphalt.repeat.set(1 / 6, 1 / 6);
 
+  const stopPadTex = makeTex(128, 128, drawStopPad, 'stoppad');
+  stopPadTex.repeat.set(1 / 6, 1 / 6);
+
   // ------------------------------------------------------------- cer
   // 2:1 ca equirectangular (PMREM pentru env map); pe background e întins
   // pe tot ecranul — gradientul e vertical, deci aspectul orizontal nu contează
@@ -335,11 +384,21 @@ export function createSurfaces(THREE, opts = {}) {
     concrete: '#5e5b54',
     water: '#152438',
     rail: '#4e565f',
-    pad: '#55524a',
+    pad: '#5a4438',
   };
 
   function lam(map, extra) {
     const m = new THREE.MeshLambertMaterial(Object.assign(map ? { map } : {}, extra || {}));
+    materials.push(m);
+    return m;
+  }
+
+  // MeshStandardMaterial pentru suprafețele de drum/parcare/pavaj: rugozitate
+  // mare (asfalt mat, uzat), fără metalism; primește și ea vertexColors/night.
+  function std(map, rough, extra) {
+    const m = new THREE.MeshStandardMaterial(Object.assign({
+      map: map || null, roughness: rough, metalness: 0,
+    }, extra || {}));
     materials.push(m);
     return m;
   }
@@ -354,20 +413,20 @@ export function createSurfaces(THREE, opts = {}) {
       night: lam(grassFieldTex, { color: NIGHT_TINT.grass }),
     },
     roadMajor: {
-      day: lam(majorTex, { vertexColors: true, side: THREE.DoubleSide }),
-      night: lam(majorTex, { vertexColors: true, side: THREE.DoubleSide, color: NIGHT_TINT.road }),
+      day: std(majorTex, 0.92, { vertexColors: true, side: THREE.DoubleSide }),
+      night: std(majorTex, 0.92, { vertexColors: true, side: THREE.DoubleSide, color: NIGHT_TINT.road }),
     },
     roadMinor: {
-      day: lam(minorTex, { vertexColors: true, side: THREE.DoubleSide }),
-      night: lam(minorTex, { vertexColors: true, side: THREE.DoubleSide, color: NIGHT_TINT.road }),
+      day: std(minorTex, 0.93, { vertexColors: true, side: THREE.DoubleSide }),
+      night: std(minorTex, 0.93, { vertexColors: true, side: THREE.DoubleSide, color: NIGHT_TINT.road }),
     },
     roadService: {
-      day: lam(serviceTex, { vertexColors: true, side: THREE.DoubleSide }),
-      night: lam(serviceTex, { vertexColors: true, side: THREE.DoubleSide, color: NIGHT_TINT.road }),
+      day: std(serviceTex, 0.9, { vertexColors: true, side: THREE.DoubleSide }),
+      night: std(serviceTex, 0.9, { vertexColors: true, side: THREE.DoubleSide, color: NIGHT_TINT.road }),
     },
     roadPaving: {
-      day: lam(pavingTex, { vertexColors: true, side: THREE.DoubleSide }),
-      night: lam(pavingTex, { vertexColors: true, side: THREE.DoubleSide, color: NIGHT_TINT.road }),
+      day: std(pavingTex, 0.95, { vertexColors: true, side: THREE.DoubleSide }),
+      night: std(pavingTex, 0.95, { vertexColors: true, side: THREE.DoubleSide, color: NIGHT_TINT.road }),
     },
     rail: {
       day: lam(null, { vertexColors: true, side: THREE.DoubleSide }),
@@ -378,8 +437,8 @@ export function createSurfaces(THREE, opts = {}) {
       night: lam(grassFieldTex, { vertexColors: true, side: THREE.DoubleSide, color: NIGHT_TINT.grass }),
     },
     areaParking: {
-      day: lam(parkingTex, { vertexColors: true, side: THREE.DoubleSide }),
-      night: lam(parkingTex, { vertexColors: true, side: THREE.DoubleSide, color: NIGHT_TINT.road }),
+      day: std(parkingTex, 0.9, { vertexColors: true, side: THREE.DoubleSide }),
+      night: std(parkingTex, 0.9, { vertexColors: true, side: THREE.DoubleSide, color: NIGHT_TINT.road }),
     },
     areaConcrete: {
       day: lam(concreteTex, { vertexColors: true, side: THREE.DoubleSide }),
@@ -390,8 +449,8 @@ export function createSurfaces(THREE, opts = {}) {
       night: lam(null, { color: NIGHT_TINT.water, side: THREE.DoubleSide }),
     },
     stopPad: {
-      day: lam(padAsphalt, { color: '#9aa0aa', side: THREE.DoubleSide }),
-      night: lam(padAsphalt, { color: NIGHT_TINT.pad, side: THREE.DoubleSide }),
+      day: std(stopPadTex, 0.88, { side: THREE.DoubleSide }),
+      night: std(stopPadTex, 0.88, { color: NIGHT_TINT.pad, side: THREE.DoubleSide }),
     },
   };
 

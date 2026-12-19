@@ -46,6 +46,11 @@ let compassRoseEl = null;    // rozeta busolei (rotită după azimutul camerei)
 let coordLabelEl = null;     // eticheta cu lat/lon lângă cursor (doar mouse)
 let surfaceMeshes = [];       // mesh-uri cu material zi/noapte comutabil {mesh, role}
 let roadYArr = [];            // cota benzii de rulare, după indexul din scene.json
+// Cota de bază a benzii de rulare și pasul vertical pe drum (drumurile se
+// suprapun după rang, cele mai late dedesupt). Pasul e mic (0,5 mm) ca la
+// intersecțiile dintre străzi să nu apară praguri între benzi.
+const ROAD_BASE_Y = 0.35;
+const ROAD_Y_STEP = 0.0005;
 let detail = null;            // modulul de clădiri detaliate {group, pick, dispose}
 let detailMeshes = [];        // mesh-urile din detail.group, în pickables
 let facades = null;           // modulul de fațade de blocuri {group, pick, dispose}
@@ -399,7 +404,9 @@ function setupThree() {
   // overview, deci near/far trebuie să înceapă devreme ca bruma să fie vizibilă
   scene.fog = new THREE.Fog('#d7e3ee', 600, 6000);
 
-  camera = new THREE.PerspectiveCamera(55, 1, 3, 12000);
+  // near mic (0,5 m): la vederea de stradă (~2,5 m) obiectele din prim-plan
+  // (pavele, coloane, mașini) nu se mai taie; far 12000 rămâne pentru brumă.
+  camera = new THREE.PerspectiveCamera(55, 1, 0.5, 12000);
 
   renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -469,7 +476,7 @@ function setupThree() {
     composer.addPass(new RenderPass(scene, camera));
     ssaoPass = new SSAOPass(scene, camera, 1, 1);
     // kernelRadius în metri; min/maxDistance normalizate pe [near, far]
-    // (near=3, far=12000 -> 1 m ≈ 8.3e-5)
+    // (near=0.5, far=12000 -> 1 m ≈ 8.3e-5)
     ssaoPass.kernelRadius = 1.6;
     ssaoPass.minDistance = 0.00002;
     ssaoPass.maxDistance = 0.0004;
@@ -554,6 +561,30 @@ function addGroundAndDistrict() {
   }
 }
 
+// Eșantioane de-a lungul drumurilor (world XZ, la ~6 m) — detail.js le folosește
+// ca să decidă ce fronturi de pavilion/comerț stau cu fața la stradă (canopy,
+// coloane, table cu nume magazin). Calculat o singură dată.
+let _roadPts = null;
+function roadWorldSamples() {
+  if (_roadPts) return _roadPts;
+  const pts = [];
+  for (const r of (sceneData.roads || [])) {
+    const rp = r.pts || [];
+    let carry = 0;
+    for (let i = 1; i < rp.length; i++) {
+      const ax = rp[i - 1][0], ay = rp[i - 1][1];
+      const dx = rp[i][0] - ax, dy = rp[i][1] - ay;
+      const L = Math.hypot(dx, dy);
+      if (L < 1e-9) continue;
+      let t = carry;
+      while (t <= L) { pts.push(ax + dx * t / L, -(ay + dy * t / L)); t += 6; }
+      carry = t - L;
+    }
+  }
+  _roadPts = pts;
+  return pts;
+}
+
 // Clădirile detaliate (modulul detail.js): zidărie, acoperișuri, ferestre,
 // balcoane; la noapte ferestrele aprinse (opts.night). Se reconstruiesc la
 // comutarea zi/noapte, ca bucket-urile să aibă materialele de ferestre aprinse.
@@ -585,7 +616,10 @@ async function addBuildings() {
 
   // blocurile de locuințe se desenează cu fațadele din facades.js; detail.js le
   // sară (opts.skip), ca cele două module să nu se suprapună pe aceiași pereți
-  detail = buildDetailedBuildings(THREE, list, { night: nightMode, skip: isBlockOfFlats });
+  detail = buildDetailedBuildings(THREE, list, {
+    night: nightMode, skip: isBlockOfFlats,
+    pois: sceneData.pois || [], roadPts: roadWorldSamples(),
+  });
   scene.add(detail.group);
   for (const m of detail.group.children) {
     m.userData.isDetail = true;
@@ -664,11 +698,14 @@ function addRoads() {
   const byFamily = { major: [], minor: [], paving: [], service: [] };
   order.forEach((o, rank) => {
     if (!o.r.pts || o.r.pts.length < 2) return;
-    const fam = roadFamily(o.r.kind);
+    let fam = roadFamily(o.r.kind);
+    // benzile înguste (sub 7 m) nu primesc marcaj central întrerupt — ca la
+    // străzile rezidențiale — indiferent de felul înregistrat (tertiary)
+    if (fam === 'major' && (o.w || 4) < 7) fam = 'minor';
     // variație fină de ton pe drum (culoarea o poartă textura, nu vertex-ul)
     const tone = 0.92 + 0.08 * hash01(String(o.i));
     const col = new THREE.Color().setScalar(tone);
-    const y = 0.35 + rank * 0.0015;
+    const y = ROAD_BASE_Y + rank * ROAD_Y_STEP;
     roadYArr[o.i] = y; // addStopPads are nevoie de cota benzii drumului
     const g = buildRibbon(o.r.pts, Math.max(o.w || 4, 0.8), y,
       col, 'aRoad', o.i, ROAD_FAMILY_UV[fam]);
@@ -691,7 +728,7 @@ function addRoads() {
 function addRails() {
   const rails = sceneData.rails || [];
   if (!rails.length) return;
-  const roadTop = 0.35 + (sceneData.roads || []).length * 0.0015;
+  const roadTop = ROAD_BASE_Y + (sceneData.roads || []).length * ROAD_Y_STEP;
   const geoms = [];
   rails.forEach((r, i) => {
     if (!r.pts || r.pts.length < 2) return;
@@ -803,7 +840,8 @@ function addStopPads() {
     const L = 14, W = 3.2;
     const hx = best[0] * L / 2, hz = -best[1] * L / 2;   // semi-lungime pe direcția drumului
     const px = -hz * (W / L), pz = hx * (W / L);         // semi-lățime, perpendicular
-    const cx = s.p[0], cz = -s.p[1], cy = bestY + 0.16;
+    // ușor deasupra benzii de rulare (evită z-fighting fără prag vizibil)
+    const cx = s.p[0], cz = -s.p[1], cy = bestY + 0.09;
     const g = new THREE.BufferGeometry();
     const pos = new Float32Array([
       cx - hx - px, cy, cz - hz - pz,
@@ -829,13 +867,8 @@ function addStopPads() {
   const mesh = new THREE.Mesh(merged);
   mesh.name = 'stop-pads';
   mesh.receiveShadow = true;
+  // culoarea (teracota uzată) e în textură/material din textures.js
   addSurfaceMesh(mesh, 'stopPad');
-  // texelul texturii de asfalt a pavellor e deja închis (~#333); înmulțit cu
-  // griul materialului din textures.js (în spațiu liniar) ieșea aproape negru
-  // după tonemapping (o gaură în bandă). Cu alb, pavelele se citesc drept
-  // asfalt închis, ușor mai întunecat decât carosabilul.
-  const padDay = surfaces.mats.stopPad && surfaces.mats.stopPad.day;
-  if (padDay) padDay.color.set('#ffffff');
 }
 
 // Conturul cartierului ca linie „fat" (Line2), cu lățime în pixeli: rămâne
@@ -844,7 +877,7 @@ function addStopPads() {
 function addBoundary() {
   const bnd = sceneData.boundary;
   if (!bnd || bnd.length < 3) return;
-  const roadTop = 0.35 + (sceneData.roads || []).length * 0.0015;
+  const roadTop = ROAD_BASE_Y + (sceneData.roads || []).length * ROAD_Y_STEP;
   const y = roadTop + 0.08 + (sceneData.rails || []).length * 0.002 + 0.1;
   const pos = [];
   for (const p of bnd.concat([bnd[0]])) pos.push(p[0], y, -p[1]);
@@ -1592,17 +1625,19 @@ function applyRouteView(ref) {
   placeStreetCam(pts[i][0], -pts[i][1], dx, -dy);
 }
 
-// vedere spre terminusul de la Strada Dridu / Strada Pajurei (hash #dridu):
-// de la nord-est, puţin deasul străzilor (scena 424, 296), privind spre
-// complexul comercial şi intersecția cu Strada Dridu (scena ~398, 262),
-// de unde se vede bucla de întors a troleibuzului 86
+// vedere spre intersecția Dridu/Pajurei și complexul comercial (hash #dridu):
+// de la nord-est, puţin deasul benzii de rulare, privind spre pavilion şi
+// intersecția cu Strada Dridu (scena ~384, 254). Poziția veche (424, 296) era
+// în coronamentul unui copac; după coborârea lui near la 0,5 m (vederile de
+// stradă nu mai taie frunze apropiate) cadrul se afunda complet în verde,
+// așa că pozícia a fost mutată la (414, 286), liberă de coroane.
 function applyDriduView() {
   // world coords: X = x, Z = -y
-  camera.position.set(424, 9, -296);
-  controls.target.set(398, 2, -262);
+  camera.position.set(414, 8, -286);
+  controls.target.set(384, 2, -254);
   camera.lookAt(controls.target);
   controls.update();
-  console.log('[paj] dridu view: de la nord-est spre intersecția Dridu/Pajurei și bucla 86');
+  console.log('[paj] dridu view: de la nord-est spre intersecția Dridu/Pajurei și pavilion');
 }
 
 // vedere la nivelul străzii pe Strada Pajurei, lângă nr. 24 (hash #pajurei24):
