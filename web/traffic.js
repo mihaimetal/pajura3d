@@ -29,6 +29,7 @@ import { Line2 } from 'three/addons/lines/Line2.js';
 import { LineGeometry } from 'three/addons/lines/LineGeometry.js';
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 import { createVegetation } from './vegetation.js';
+import { createModels } from './models.js';
 
 // ------------------------------------------------------------------ constants
 
@@ -77,29 +78,19 @@ function pathLength(pts) {
   return l;
 }
 
-const CAR_COLORS = [
-  '#c9463a', '#c9463a', '#b03a2e',                       // reds
-  '#3d6fb5', '#2f5d9e', '#5a8fd0',                       // blues
-  '#e8e4da', '#e8e4da', '#f2f0e8', '#d8d4c8',            // whites / silvers
-  '#5a5f66', '#42474d', '#6e747c',                       // greys
-  '#2e7d4f', '#4c8b3a',                                  // greens
-  '#d9a13b', '#c07f2d',                                  // ochre
-  '#7a4fb5', '#a63d6e', '#31a3a3',                       // accents
-];
+function pointInRing(x, y, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][0], yi = ring[i][1];
+    const xj = ring[j][0], yj = ring[j][1];
+    if ((yi > y) !== (yj > y) &&
+        x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
 
-const SHIRT_COLORS = [
-  '#c0392b', '#2980b9', '#27ae60', '#f39c12', '#8e44ad', '#16a085',
-  '#d35400', '#2c3e50', '#e8e4da', '#7f8c8d', '#c2185b', '#5d4037',
-  '#00838f', '#9e9d24', '#3949ab', '#00695c',
-];
-
-const SKIN_COLORS = [
-  '#f2c9a8', '#e0ac8b', '#c68863', '#a06a48', '#8d5524', '#f7d7bb', '#6e4a2f',
-];
-
-// Trolleybuses: light body + per-vehicle coloured stripe; trams: coloured body.
-const TROLLEY_STRIPES = ['#2e7d4f', '#1f6fb2', '#b23a2f', '#e0b23c', '#00838f'];
-const TRAM_COLORS = ['#c8342b', '#e0b23c', '#3a6ea5', '#78909c'];
+// Colours (cars / shirts / skins / bags / trolley stripes / tram liveries)
+// live in models.js and are read from `models.colors.*` below.
 
 // Trees: street kinds that get pavement tree rows + old species codes
 // (0 = round deciduous, 1 = tall oval, 2 = conic conifer), mapped to
@@ -137,72 +128,16 @@ function partBox(THREE, w, h, d, x, y, z, color) {
   return g;
 }
 
-function partCylinder(THREE, r, len, seg, x, y, z, color) {
-  const g = new THREE.CylinderGeometry(r, r, len, seg);
-  g.rotateZ(Math.PI / 2); // axle along X
-  paintGeom(g, THREE, color);
-  g.translate(x, y, z);
-  return g;
-}
-
 function mergeParts(parts) {
   const merged = mergeGeometries(parts, false);
   for (const p of parts) p.dispose();
   return merged;
 }
 
-// Low-poly car facing +Z, origin on the road surface under its centre.
-// ~4.3 m long, 1.75 m wide, 1.33 m tall.
-function buildCarGeometry(THREE) {
-  const white = '#ffffff';
-  const glass = '#232a33';
-  const tyre = '#15161a';
-  const parts = [
-    partBox(THREE, 1.75, 0.52, 4.30, 0, 0.51, 0.00, white),    // body
-    partBox(THREE, 1.56, 0.50, 2.15, 0, 0.99, -0.10, glass),   // cabin glass
-    partBox(THREE, 1.50, 0.10, 1.95, 0, 1.28, -0.10, white),   // roof
-    partBox(THREE, 1.70, 0.16, 0.30, 0, 0.42, 2.05, '#3a3f45'), // bumpers
-    partBox(THREE, 1.70, 0.16, 0.30, 0, 0.42, -2.05, '#3a3f45'),
-    partCylinder(THREE, 0.30, 0.24, 6, 0.80, 0.30, 1.32, tyre),
-    partCylinder(THREE, 0.30, 0.24, 6, -0.80, 0.30, 1.32, tyre),
-    partCylinder(THREE, 0.30, 0.24, 6, 0.80, 0.30, -1.32, tyre),
-    partCylinder(THREE, 0.30, 0.24, 6, -0.80, 0.30, -1.32, tyre),
-  ];
-  return mergeParts(parts);
-}
-
-// Low-poly pedestrian torso facing +Z, origin at the feet. The head is a
-// separate instanced mesh so it can carry its own (skin) instance colour.
-function buildPersonBodyGeometry(THREE) {
-  const trousers = '#2a2d38';
-  const shirt = '#ffffff'; // tinted per instance
-  const parts = [
-    partBox(THREE, 0.34, 0.78, 0.22, 0, 0.39, 0, trousers),   // legs
-    partBox(THREE, 0.42, 0.62, 0.26, 0, 1.09, 0, shirt),      // torso
-    partBox(THREE, 0.10, 0.56, 0.14, 0.26, 1.06, 0, shirt),   // arms
-    partBox(THREE, 0.10, 0.56, 0.14, -0.26, 1.06, 0, shirt),
-  ];
-  return mergeParts(parts);
-}
-
-function buildPersonHeadGeometry(THREE) {
-  const parts = [
-    partBox(THREE, 0.20, 0.23, 0.20, 0, 1.53, 0, '#ffffff'), // tinted with skin
-    partBox(THREE, 0.21, 0.07, 0.21, 0, 1.63, 0, '#241a12'), // hair
-  ];
-  return mergeParts(parts);
-}
-
-// Trolleybus/tram facing +Z, origin on the road under its centre.
-// 12 m long, 2.5 m wide, roof ~2.9 m. Trolleybuses carry two poles that
-// reach up to BUS_WIRE_Y (the two contact wires) and lean backwards; trams
-// carry a single-arm pantograph whose shoe touches the single contact wire
-// (BUS_WIRE_Y above the track, minus the 0.02 ride offset).
-// Livery: trolleybuses get a light body (the coloured stripe is a separate
-// instanced mesh, tinted per vehicle) plus a lit route display on the front;
-// trams get a white body tinted per instance with their own colour.
+// Vehicle and person models come from models.js (buildCar / buildTransit /
+// buildPerson there); this module only places them. BUS_WIRE_Y is the
+// contact-wire height the trolleybus poles / tram pantographs reach.
 const BUS_WIRE_Y = 5.5;
-const BUS_LEN = 12.0;
 
 // Night headlight beams (task 15): every moving vehicle throws a soft
 // additive light pool on the road ahead, fading over ~15-25 m. The pool is
@@ -212,96 +147,6 @@ const BEAM_LEN_CAR = 19;   // m ahead of the car's front bumper
 const BEAM_LEN_BUS = 25;   // m for trolleybuses/trams (longer vehicles)
 const BEAM_W_CAR = 5.2;
 const BEAM_W_BUS = 7.0;
-
-// straight bar from (y0, z0) to (y1, z1) in the local Y-Z plane, at lateral x
-function barBetween(THREE, x, y0, z0, y1, z1, w, color) {
-  const dy = y1 - y0, dz = z1 - z0;
-  const len = Math.hypot(dy, dz);
-  const g = new THREE.BoxGeometry(w, len, w);
-  paintGeom(g, THREE, color);
-  g.rotateX(Math.atan2(dz, dy));
-  g.translate(x, (y0 + y1) / 2, (z0 + z1) / 2);
-  return g;
-}
-
-function buildBusGeometry(THREE, tram) {
-  const glass = '#232a33';
-  const skirt = '#31353b';
-  const metal = '#8b9096';
-  const tyre = '#15161a';
-  const body = tram ? '#ffffff' : '#ece8dd';   // troleibuz: crem deschis
-  const roof = tram ? '#c9ced3' : '#d9d5c9';
-
-  const parts = [
-    partBox(THREE, 2.50, 2.30, BUS_LEN, 0, 1.55, 0.00, body),        // body
-    partBox(THREE, 2.54, 0.95, 11.30, 0, 2.18, 0.00, glass),         // window band
-    partBox(THREE, 2.44, 0.42, 0.12, 0, 2.16, 5.98, glass),          // parbriz
-    partBox(THREE, 2.44, 0.42, 0.12, 0, 2.16, -5.98, glass),         // geam spate
-    partBox(THREE, 2.53, 0.55, BUS_LEN + 0.04, 0, 0.66, 0.00, skirt), // lower band
-    partBox(THREE, 2.36, 0.16, 11.40, 0, 2.78, 0.00, roof),          // roof
-    partCylinder(THREE, 0.50, 0.32, 8, 1.08, 0.50, 3.90, tyre),
-    partCylinder(THREE, 0.50, 0.32, 8, -1.08, 0.50, 3.90, tyre),
-    partCylinder(THREE, 0.50, 0.32, 8, 1.08, 0.50, -3.50, tyre),
-    partCylinder(THREE, 0.50, 0.32, 8, -1.08, 0.50, -3.50, tyre),
-  ];
-  if (tram) {
-    // bandă deschisă la tramvai (nuanță mai light a culorii per-instance)
-    parts.push(partBox(THREE, 2.52, 0.30, BUS_LEN - 0.10, 0, 1.30, 0.00, '#e9e5da'));
-  }
-
-  if (tram) {
-    // single-arm pantograph: base frame on the roof, lower arm up-forward,
-    // upper arm up-back to the contact bar; shoe top at local y ~5.48, so it
-    // touches the contact wire (BUS_WIRE_Y - 0.02 ride offset).
-    parts.push(partBox(THREE, 1.50, 0.12, 2.00, 0, 2.86, 0.10, skirt));   // base frame
-    parts.push(barBetween(THREE, 0, 2.92, 1.00, 4.10, -0.30, 0.08, metal)); // lower arm
-    parts.push(barBetween(THREE, 0, 4.10, -0.30, 5.34, 0.45, 0.07, metal)); // upper arm
-    parts.push(partBox(THREE, 1.90, 0.06, 0.18, 0, 5.38, 0.45, metal));    // contact bar
-    parts.push(partBox(THREE, 0.90, 0.06, 0.14, 0, 5.45, 0.45, metal));    // shoe
-  } else {
-    // trolley pole: base on the roof, tip at BUS_WIRE_Y, leaning towards -Z
-    const px = 0.55, pz0 = 1.6, y0 = 2.86, y1 = BUS_WIRE_Y, z1 = -1.5;
-    parts.push(partBox(THREE, 0.26, 0.30, 0.70, px, 2.97, pz0, skirt));   // pole bases
-    parts.push(partBox(THREE, 0.26, 0.30, 0.70, -px, 2.97, pz0, skirt));
-    for (const sx of [px, -px]) {
-      parts.push(barBetween(THREE, sx, y0, pz0, y1, z1, 0.07, metal));
-      // pole shoe touching the wire
-      parts.push(partBox(THREE, 0.10, 0.10, 0.30, sx, y1, z1, metal));
-    }
-  }
-  return mergeParts(parts);
-}
-
-// Trolleybus stripe: white box around the body at mid height; only the sides
-// stick out (3 cm) past the body, the rest hides inside. Tinted per instance
-// with the vehicle's stripe colour.
-function buildBusStripeGeometry(THREE) {
-  return partBox(THREE, 2.56, 0.34, BUS_LEN - 0.06, 0, 1.30, 0.00, '#ffffff');
-}
-
-// Lit route display ("86"): small canvas texture on a plane at the vehicle
-// front. MeshBasicMaterial => always bright, like a real lit destination sign.
-function makeRouteTexture(THREE, text) {
-  const c = document.createElement('canvas');
-  c.width = 128; c.height = 48;
-  const ctx = c.getContext('2d');
-  ctx.fillStyle = '#14171b';
-  ctx.fillRect(0, 0, 128, 48);
-  ctx.fillStyle = '#ffb03a';
-  ctx.font = '700 34px "Courier New", monospace';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(text, 64, 26);
-  const t = new THREE.CanvasTexture(c);
-  t.colorSpace = THREE.SRGBColorSpace;
-  return t;
-}
-
-function buildRouteDisplayGeometry(THREE) {
-  const g = new THREE.PlaneGeometry(0.92, 0.34);
-  g.translate(0, 2.52, 6.05);
-  return g;
-}
 
 // ------------------------------------------------------------------ main factory
 
@@ -598,7 +443,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   // created after the bus meshes exist (they need nLightCars + nBuses);
   // see the "night vehicle lights" section below
   let beamMesh = null;
-  let busLightMesh = null;
+  let busHeadMesh = null;
+  let busTailMesh = null;
 
   function makeInstanced(geom, mat, count, name, dynamic) {
     const mesh = new THREE.InstancedMesh(geom, mat, Math.max(count, 1));
@@ -611,15 +457,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     return mesh;
   }
 
-  // mașinile și troleibuze/tramvaiile sunt PBR: primesc reflexii din
-  // scene.environment (env map din cer, generat în app.js)
-  const carMat = new THREE.MeshStandardMaterial({
-    vertexColors: true, roughness: 0.42, metalness: 0.22, envMapIntensity: 0.9,
-  });
-  const personMat = new THREE.MeshLambertMaterial({ vertexColors: true });
-  const busMat = new THREE.MeshStandardMaterial({
-    vertexColors: true, roughness: 0.5, metalness: 0.15, envMapIntensity: 0.7,
-  });
+  // Vehicle / person models + their materials (PBR for cars and transit,
+  // Lambert + walk-cycle shader for people) come from models.js; it owns
+  // every geometry/material it creates, disposed via models.dispose().
+  const models = createModels(THREE);
   const poleMat = new THREE.MeshLambertMaterial({ color: '#4a555c' });
   // contact wires: screen-space px lines (thin dark strands, not pipes)
   const wireLineMat = new LineMaterial({ color: WIRE_COLOR, linewidth: WIRE_LW });
@@ -709,32 +550,139 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     }
   }
 
-  const nCars = cars.length;
-  const carsMesh = makeInstanced(buildCarGeometry(THREE), carMat, nCars, 'traffic-cars', true);
-  carsMesh.castShadow = true;
-  carsMesh.receiveShadow = true;
-  for (let i = 0; i < nCars; i++) {
-    _col.set(CAR_COLORS[(rng() * CAR_COLORS.length) | 0]);
-    carsMesh.setColorAt(i, _col);
+  // Static cars scattered through the `parking` areas (spots computed here,
+  // in the cars section, so the lot cars share the per-style mesh pairs
+  // below; they are placed in the "parked cars in lots" section further
+  // down). Cars parked on the street itself are handled above.
+  const lotSpots = [];
+  {
+    const lotAreas = (data.areas || []).filter(
+      (a) => a && a.cat === 'parking' &&
+        Array.isArray(a.ring) && a.ring.length >= 3);
+    for (const a of lotAreas) {
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const p of a.ring) {
+        if (p[0] < minX) minX = p[0];
+        if (p[1] < minY) minY = p[1];
+        if (p[0] > maxX) maxX = p[0];
+        if (p[1] > maxY) maxY = p[1];
+      }
+      const areaM2 = (maxX - minX) * (maxY - minY);
+      const want = Math.min(14, Math.max(2, Math.floor(areaM2 / 60)));
+      let placed = 0, tries = 0;
+      while (placed < want && tries < want * 12) {
+        tries++;
+        const x = minX + rng() * (maxX - minX);
+        const y = minY + rng() * (maxY - minY);
+        if (!pointInRing(x, y, a.ring)) continue;
+        // parking rings may touch roads - keep lot cars off carriageways
+        if (insideExtendedCarriageway(x, y, -1)) continue;
+        let clash = false;
+        for (const o of lotSpots) {
+          const dx = o.x - x, dy = o.y - y;
+          if (dx * dx + dy * dy < 5.5 * 5.5) { clash = true; break; }
+        }
+        if (clash) continue;
+        lotSpots.push({
+          x, y,
+          yaw: ((rng() * 4) | 0) * Math.PI / 2 + (rng() - 0.5) * 0.3,
+        });
+        placed++;
+      }
+    }
   }
-  if (carsMesh.instanceColor) carsMesh.instanceColor.needsUpdate = true;
 
-  // Night lights: head/tail bars per moving car. The geometry is baked at the
-  // car's front/rear end, so a light instance shares the car's matrix. Only
-  // visible at night (setNight). Parked cars keep their lights off.
-  const carLightIdx = new Int32Array(nCars).fill(-1);
+  const nCars = cars.length;
+
+  // --- body styles: one paint/trim mesh pair per style --------------------
+  // Seeded mix for the moving cars: ~8% taxis (model default livery), ~6%
+  // vans, the rest hatchback/sedan/estate/suv. Parked + lot cars: base
+  // styles only. Every car / lot spot keeps {style, slot} so the matrix
+  // writes target the right pair; moving cars additionally get lightSlot
+  // (that style's night-light meshes) and beamSlot (headlight-beam
+  // instance: cars first, then the buses).
+  const CAR_BASE_STYLES = ['hatchback', 'sedan', 'estate', 'suv'];
+  const styleNext = {};
+  for (const s of models.carStyles) styleNext[s] = 0;
+  for (let i = 0; i < nCars; i++) {
+    const c = cars[i];
+    let style;
+    if (c.parked) {
+      style = CAR_BASE_STYLES[(rng() * CAR_BASE_STYLES.length) | 0];
+    } else {
+      const r = rng();
+      style = r < 0.08 ? 'taxi'
+        : r < 0.14 ? 'van'
+          : CAR_BASE_STYLES[(rng() * CAR_BASE_STYLES.length) | 0];
+    }
+    c.style = style;
+    c.slot = styleNext[style]++;
+  }
+  for (const o of lotSpots) {
+    o.style = CAR_BASE_STYLES[(rng() * CAR_BASE_STYLES.length) | 0];
+    o.slot = styleNext[o.style]++;
+  }
+
   let nLightCars = 0;
-  for (let i = 0; i < nCars; i++) if (!cars[i].parked) carLightIdx[i] = nLightCars++;
-  const hlGeom = new THREE.BoxGeometry(1.50, 0.13, 0.10);
-  hlGeom.translate(0, 0.55, 2.16);
-  const tlGeom = new THREE.BoxGeometry(1.50, 0.11, 0.10);
-  tlGeom.translate(0, 0.58, -2.16);
-  const carHeadMesh = makeInstanced(hlGeom,
-    new THREE.MeshBasicMaterial({ color: '#ffe9b8', toneMapped: false }), nLightCars, 'traffic-car-headlights', true);
-  const carTailMesh = makeInstanced(tlGeom,
-    new THREE.MeshBasicMaterial({ color: '#ff5030', toneMapped: false }), nLightCars, 'traffic-car-taillights', true);
-  carHeadMesh.visible = night;
-  carTailMesh.visible = night;
+  const carLightNext = {};
+  for (const s of models.carStyles) carLightNext[s] = 0;
+  for (let i = 0; i < nCars; i++) {
+    const c = cars[i];
+    if (c.parked) {
+      c.lightSlot = -1;
+      c.beamSlot = -1;
+    } else {
+      c.lightSlot = carLightNext[c.style]++;
+      c.beamSlot = nLightCars++;
+    }
+    // headlight beams start at the model's front face (length/2 ahead)
+    c.front = models.car(c.style).dims.len / 2;
+  }
+
+  // One paint/trim pair per style, plus head/tail light meshes for the
+  // moving cars of that style. Geometries/materials belong to models.js
+  // (models.dispose() frees them) — never push them through makeInstanced().
+  const carModels = {};
+  {
+    const mkMesh = (geom, mat, count, name, shadow) => {
+      const mesh = new THREE.InstancedMesh(geom, mat, Math.max(count, 1));
+      mesh.name = name;
+      mesh.count = count;
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      mesh.frustumCulled = false;
+      if (shadow) { mesh.castShadow = true; mesh.receiveShadow = true; }
+      group.add(mesh);
+      return mesh;
+    };
+    for (const s of models.carStyles) {
+      const n = styleNext[s];
+      if (!n) continue;
+      const mod = models.car(s);
+      const paintMesh = mkMesh(mod.paint, mod.material, n, 'traffic-cars-' + s, true);
+      const trimMesh = mkMesh(mod.trim, mod.material, n, 'traffic-car-trims-' + s, true);
+      // instance colour on the paint mesh only: taxis take the model's
+      // default livery, everything else the Bucharest-ish models.colors mix
+      for (let i = 0; i < nCars; i++) {
+        const c = cars[i];
+        if (c.style !== s) continue;
+        _col.set(c.style === 'taxi' && mod.defaultColor ? mod.defaultColor
+          : models.colors.cars[(rng() * models.colors.cars.length) | 0]);
+        paintMesh.setColorAt(c.slot, _col);
+      }
+      if (paintMesh.instanceColor) paintMesh.instanceColor.needsUpdate = true;
+      // Night lights: the head/tail anchors are baked at the car's front/
+      // rear end, so a light instance shares the car's matrix. Moving cars
+      // only, visible at night only (setNight). Parked cars keep lights off.
+      const nLight = carLightNext[s];
+      const headMesh = mkMesh(mod.head, models.materials.lampHead, nLight,
+        'traffic-car-headlights-' + s, false);
+      const tailMesh = mkMesh(mod.tail, models.materials.lampTail, nLight,
+        'traffic-car-taillights-' + s, false);
+      headMesh.visible = night;
+      tailMesh.visible = night;
+      carModels[s] = { mod, paintMesh, trimMesh, headMesh, tailMesh };
+    }
+  }
 
   // place a car instance (also used once for the parked ones)
   function writeCarMatrix(i, c) {
@@ -760,25 +708,31 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     }
     _m.makeRotationY(yaw);
     _m.setPosition(wx, wy, wz);
-    carsMesh.setMatrixAt(i, _m);
-    const li = carLightIdx[i];
-    if (li >= 0) {
-      carHeadMesh.setMatrixAt(li, _m);
-      carTailMesh.setMatrixAt(li, _m);
+    const cm = carModels[c.style];
+    cm.paintMesh.setMatrixAt(c.slot, _m);
+    cm.trimMesh.setMatrixAt(c.slot, _m);
+    if (c.lightSlot >= 0) {
+      cm.headMesh.setMatrixAt(c.lightSlot, _m);
+      cm.tailMesh.setMatrixAt(c.lightSlot, _m);
       // headlight beam: quad starts at the front bumper, stretches ahead
       if (beamMesh) {
         _bm.makeRotationY(yaw);
         _bm.scale(_bv.set(BEAM_W_CAR, 1, BEAM_LEN_CAR));
         _bm.setPosition(
-          wx + Math.sin(yaw) * 2.3, wy + 0.14, wz + Math.cos(yaw) * 2.3);
-        beamMesh.setMatrixAt(li, _bm);
+          wx + Math.sin(yaw) * c.front, wy + 0.14, wz + Math.cos(yaw) * c.front);
+        beamMesh.setMatrixAt(c.beamSlot, _bm);
       }
     }
   }
   for (let i = 0; i < nCars; i++) {
     if (cars[i].parked) writeCarMatrix(i, cars[i]);
   }
-  carsMesh.instanceMatrix.needsUpdate = true;
+  for (const s of models.carStyles) {
+    const cm = carModels[s];
+    if (!cm) continue;
+    cm.paintMesh.instanceMatrix.needsUpdate = true;
+    cm.trimMesh.instanceMatrix.needsUpdate = true;
+  }
 
   // car reaches a road endpoint: leave a smooth Bézier turn onto a connected
   // road (or a hairpin when the only option is to turn round). No teleporting.
@@ -911,9 +865,14 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       }
       writeCarMatrix(i, c);
     }
-    carsMesh.instanceMatrix.needsUpdate = true;
-    carHeadMesh.instanceMatrix.needsUpdate = true;
-    carTailMesh.instanceMatrix.needsUpdate = true;
+    for (const s of models.carStyles) {
+      const cm = carModels[s];
+      if (!cm) continue;
+      cm.paintMesh.instanceMatrix.needsUpdate = true;
+      cm.trimMesh.instanceMatrix.needsUpdate = true;
+      cm.headMesh.instanceMatrix.needsUpdate = true;
+      cm.tailMesh.instanceMatrix.needsUpdate = true;
+    }
     if (beamMesh) beamMesh.instanceMatrix.needsUpdate = true;
   }
 
@@ -1168,20 +1127,52 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   }
 
   const nPeople = people.length;
-  const bodyMesh = makeInstanced(buildPersonBodyGeometry(THREE), personMat, nPeople, 'traffic-people-body', true);
-  const headMesh = makeInstanced(buildPersonHeadGeometry(THREE), personMat, nPeople, 'traffic-people-head', true);
-  bodyMesh.castShadow = true;
-  headMesh.castShadow = true;
+  // body/head/bag InstancedMeshes sharing the models.js person geometry and
+  // its walk-cycle material; ~30% carry a tote (the rest get a zero-scale
+  // bag matrix). Geometries/materials belong to models.js — never push them
+  // through makeInstanced().
+  const pers = models.person();
+  const mkPersonMesh = (part, name) => {
+    const mesh = new THREE.InstancedMesh(part.geometry, part.material, Math.max(nPeople, 1));
+    mesh.name = name;
+    mesh.count = nPeople;
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    mesh.frustumCulled = false;
+    mesh.castShadow = true;
+    group.add(mesh);
+    return mesh;
+  };
+  const bodyMesh = mkPersonMesh(pers.body, 'traffic-people-body');
+  const headMesh = mkPersonMesh(pers.head, 'traffic-people-head');
+  const bagMesh = mkPersonMesh(pers.bag, 'traffic-people-bags');
   for (let i = 0; i < nPeople; i++) {
-    _col.set(SHIRT_COLORS[(rng() * SHIRT_COLORS.length) | 0]);
+    const p = people[i];
+    p.bag = rng() < 0.3;
+    _col.set(models.colors.shirts[(rng() * models.colors.shirts.length) | 0]);
     bodyMesh.setColorAt(i, _col);
-    _col.set(SKIN_COLORS[(rng() * SKIN_COLORS.length) | 0]);
+    _col.set(models.colors.skins[(rng() * models.colors.skins.length) | 0]);
     headMesh.setColorAt(i, _col);
+    if (p.bag) {
+      _col.set(models.colors.bags[(rng() * models.colors.bags.length) | 0]);
+      bagMesh.setColorAt(i, _col);
+    }
   }
   if (bodyMesh.instanceColor) bodyMesh.instanceColor.needsUpdate = true;
   if (headMesh.instanceColor) headMesh.instanceColor.needsUpdate = true;
+  if (bagMesh.instanceColor) bagMesh.instanceColor.needsUpdate = true;
+  // walk-cycle attributes: walkers move (aMove=1), people waiting at the
+  // stops stand and sway (aMove=0); phase/frequency from the old bob params
+  pers.fill(nPeople, (i, rec) => {
+    const p = people[i];
+    rec.phase = p.phase;
+    rec.freq = p.bobF;
+    rec.move = p.wait ? 0 : 1;
+  });
 
   let simTime = 0;
+  // zero-scale matrix for the people without a bag (bag mesh keeps nPeople
+  // instances so the walk attributes line up; hidden ones collapse to zero)
+  const _mZero = new THREE.Matrix4().makeScale(0, 0, 0);
   function updatePeople(dt) {
     for (let i = 0; i < nPeople; i++) {
       const p = people[i];
@@ -1199,14 +1190,16 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       // fixed side of the street: the offset uses the segment direction only
       const rx = dy * p.off, ry = -dx * p.off;
       const yaw = Math.atan2(dx * p.dir, -dy * p.dir);
-      const bob = 0.045 * Math.abs(Math.sin(simTime * p.bobF + p.phase));
+      // the walk shader adds the vertical bob / idle sway (aMove/aPhase)
       _m.makeRotationY(yaw);
-      _m.setPosition(_P.x + rx, p.y + bob, -(_P.y + ry));
+      _m.setPosition(_P.x + rx, p.y, -(_P.y + ry));
       bodyMesh.setMatrixAt(i, _m);
       headMesh.setMatrixAt(i, _m);
+      bagMesh.setMatrixAt(i, p.bag ? _m : _mZero);
     }
     bodyMesh.instanceMatrix.needsUpdate = true;
     headMesh.instanceMatrix.needsUpdate = true;
+    bagMesh.instanceMatrix.needsUpdate = true;
   }
 
   // -------------------------------------------------------------- pavements
@@ -1486,8 +1479,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           seg: 0, dwell: 0,
           served: new Float64Array(r.stops.length).fill(-99),
           color: r.mode === 'tram'
-            ? TRAM_COLORS[(rng() * TRAM_COLORS.length) | 0]
-            : TROLLEY_STRIPES[(rng() * TROLLEY_STRIPES.length) | 0],
+            ? models.colors.tram[(rng() * models.colors.tram.length) | 0]
+            : models.colors.trolleyStripes[(rng() * models.colors.trolleyStripes.length) | 0],
         });
       }
     }
@@ -1502,47 +1495,63 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     ' -> wire sources: ' + wireSources.length +
     ' | vehicles: ' + nBuses + ' (trolleybus ' + nTrol + ', tram ' + nTram + ')' +
     ' | people: ' + nPeople + ', cars: ' + nCars);
-  // trolleybuses and trams need different roof gear (2 poles vs pantograph),
-  // so they live in separate instanced meshes sharing the same material.
-  // Trolleybuses additionally get a per-vehicle coloured stripe and a lit
-  // route display ("86") on the front.
-  const trolMesh = makeInstanced(buildBusGeometry(THREE, false), busMat,
-    nTrol, 'traffic-trolleybuses', true);
-  const stripeMesh = makeInstanced(buildBusStripeGeometry(THREE), busMat,
-    nTrol, 'traffic-trolleybus-stripes', true);
-  const routeTex = makeRouteTexture(THREE, '86');
-  const displayMat = new THREE.MeshBasicMaterial({ map: routeTex, toneMapped: false });
-  const displayMesh = makeInstanced(buildRouteDisplayGeometry(THREE), displayMat,
-    nTrol, 'traffic-trolleybus-displays', true);
-  disposables.push(routeTex);
-  const tramMesh = makeInstanced(buildBusGeometry(THREE, true), busMat,
-    nTram, 'traffic-trams', true);
-  trolMesh.castShadow = true;
-  trolMesh.receiveShadow = true;
-  stripeMesh.castShadow = true;
-  tramMesh.castShadow = true;
-  tramMesh.receiveShadow = true;
+  // 18 m articulated trolleybuses and trams from models.js: trolleybus
+  // poles reach BUS_WIRE_Y, the tram pantograph its contact wire. Different
+  // roof gear, so separate instanced meshes sharing the models.js material.
+  // Trolleybuses additionally get a per-vehicle coloured stripe and the lit
+  // route display ("86") from the model; trams get a coloured body.
+  // Geometries/materials belong to models.js — never push through makeInstanced().
+  const trolMod = models.trolleybus();
+  const tramMod = models.tram();
+  const busFront = trolMod.dims.len / 2; // 9 m: headlight beams start here
+  const mkBusMesh = (geom, mat, count, name, shadow) => {
+    const mesh = new THREE.InstancedMesh(geom, mat, Math.max(count, 1));
+    mesh.name = name;
+    mesh.count = count;
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    mesh.frustumCulled = false;
+    if (shadow) { mesh.castShadow = true; mesh.receiveShadow = true; }
+    group.add(mesh);
+    return mesh;
+  };
+  const trolPaint = mkBusMesh(trolMod.paint, trolMod.material, nTrol,
+    'traffic-trolleybuses', true);
+  const trolTrim = mkBusMesh(trolMod.trim, trolMod.material, nTrol,
+    'traffic-trolleybus-trims', true);
+  const trolStripe = mkBusMesh(trolMod.stripe, trolMod.material, nTrol,
+    'traffic-trolleybus-stripes', true);
+  const trolDisplay = mkBusMesh(trolMod.display.geometry, trolMod.display.material,
+    nTrol, 'traffic-trolleybus-displays', false);
+  const tramPaint = mkBusMesh(tramMod.paint, tramMod.material, nTram,
+    'traffic-trams', true);
+  const tramTrim = mkBusMesh(tramMod.trim, tramMod.material, nTram,
+    'traffic-trams-trims', true);
   {
     let ti = 0, mi = 0;
     for (const b of buses) {
-      if (b.route.mode === 'tram') { b.mesh = tramMesh; b.mi = mi++; }
-      else { b.mesh = trolMesh; b.mi = ti++; }
+      if (b.route.mode === 'tram') {
+        b.mesh = tramPaint; b.trimMesh = tramTrim; b.mi = mi++;
+      } else {
+        b.mesh = trolPaint; b.trimMesh = trolTrim;
+        b.stripeMesh = trolStripe; b.displayMesh = trolDisplay; b.mi = ti++;
+      }
       _col.set(b.color);
       if (b.route.mode === 'tram') b.mesh.setColorAt(b.mi, _col); // colourful body
-      else stripeMesh.setColorAt(b.mi, _col);                     // light body + colour stripe
+      else b.stripeMesh.setColorAt(b.mi, _col);                   // light body + colour stripe
     }
   }
-  if (stripeMesh.instanceColor) stripeMesh.instanceColor.needsUpdate = true;
-  if (tramMesh.instanceColor) tramMesh.instanceColor.needsUpdate = true;
+  if (trolStripe.instanceColor) trolStripe.instanceColor.needsUpdate = true;
+  if (tramPaint.instanceColor) tramPaint.instanceColor.needsUpdate = true;
 
   // ------------------------------------------------- night vehicle lights
   // (1) headlight beam pools: one instanced additive quad per moving
-  //     vehicle — cars first (instance li = carLightIdx), then buses
-  //     (li = nLightCars + bus index). Rewritten every frame by
+  //     vehicle — cars first (instance = c.beamSlot), then buses
+  //     (instance = nLightCars + bus index). Rewritten every frame by
   //     writeCarMatrix / updateBuses with the vehicle's yaw.
-  // (2) head/tail light bars for trolleybuses/trams (cars already have
-  //     carHeadMesh/carTailMesh): white front + red rear, one merged
-  //     geometry sharing the vehicle matrix.
+  // (2) head/tail light anchors for the transit vehicles (cars have their
+  //     own per-style head/tail meshes): the models.js anchors baked at
+  //     z = ±9 m share the vehicle matrix, instanced with the lampHead /
+  //     lampTail materials. Visible at night only (setNight).
   {
     const beamGeom = new THREE.PlaneGeometry(1, 1);
     beamGeom.rotateX(-Math.PI / 2);
@@ -1570,22 +1579,25 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     beamMesh.renderOrder = 2;
     beamMesh.visible = night;
 
-    const vlGeom = mergeParts([
-      partBox(THREE, 1.90, 0.14, 0.10, 0, 0.62, BUS_LEN / 2 + 0.06, '#fff3d2'),
-      partBox(THREE, 2.00, 0.13, 0.10, 0, 0.66, -BUS_LEN / 2 - 0.06, '#ff4828'),
-    ]);
-    busLightMesh = makeInstanced(vlGeom,
-      new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false }),
-      nBuses, 'traffic-bus-lights', true);
-    busLightMesh.visible = night;
+    // trolleybus and tram share the same head/tail anchor geometry
+    busHeadMesh = mkBusMesh(trolMod.head, models.materials.lampHead, nBuses,
+      'traffic-bus-headlights', false);
+    busTailMesh = mkBusMesh(trolMod.tail, models.materials.lampTail, nBuses,
+      'traffic-bus-taillights', false);
+    busHeadMesh.visible = night;
+    busTailMesh.visible = night;
 
     // start collapsed: instances are written on the first update() frame
     _bm.makeScale(1e-4, 1e-4, 1e-4);
     for (let i = 0; i < beamMesh.count; i++) beamMesh.setMatrixAt(i, _bm);
     beamMesh.instanceMatrix.needsUpdate = true;
     _m.makeScale(1e-4, 1e-4, 1e-4);
-    for (let i = 0; i < nBuses; i++) busLightMesh.setMatrixAt(i, _m);
-    busLightMesh.instanceMatrix.needsUpdate = true;
+    for (let i = 0; i < nBuses; i++) {
+      busHeadMesh.setMatrixAt(i, _m);
+      busTailMesh.setMatrixAt(i, _m);
+    }
+    busHeadMesh.instanceMatrix.needsUpdate = true;
+    busTailMesh.instanceMatrix.needsUpdate = true;
   }
 
   // building bbox cache + point test, for the U-turn arc obstacle check
@@ -1727,16 +1739,18 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         _m.makeRotationY(syaw);
         _m.setPosition(wx, sw.wy + 0.02, -wy);
         b.mesh.setMatrixAt(b.mi, _m);
-        if (r.mode !== 'tram') {
-          stripeMesh.setMatrixAt(b.mi, _m);
-          displayMesh.setMatrixAt(b.mi, _m);
+        b.trimMesh.setMatrixAt(b.mi, _m);
+        if (b.stripeMesh) {
+          b.stripeMesh.setMatrixAt(b.mi, _m);
+          b.displayMesh.setMatrixAt(b.mi, _m);
         }
-        if (busLightMesh) busLightMesh.setMatrixAt(i, _m);
+        if (busHeadMesh) busHeadMesh.setMatrixAt(i, _m);
+        if (busTailMesh) busTailMesh.setMatrixAt(i, _m);
         if (beamMesh) {
           _bm.makeRotationY(syaw);
           _bm.scale(_bv.set(BEAM_W_BUS, 1, BEAM_LEN_BUS));
           _bm.setPosition(
-            wx + Math.sin(syaw) * 6.3, sw.wy + 0.16, -wy + Math.cos(syaw) * 6.3);
+            wx + Math.sin(syaw) * busFront, sw.wy + 0.16, -wy + Math.cos(syaw) * busFront);
           beamMesh.setMatrixAt(nLightCars + i, _bm);
         }
         continue;
@@ -1769,25 +1783,30 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       _m.makeRotationY(yaw);
       _m.setPosition(px, pY, -py);
       b.mesh.setMatrixAt(b.mi, _m);
-      if (r.mode !== 'tram') {
+      b.trimMesh.setMatrixAt(b.mi, _m);
+      if (b.stripeMesh) {
         // stripe + display follow the body
-        stripeMesh.setMatrixAt(b.mi, _m);
-        displayMesh.setMatrixAt(b.mi, _m);
+        b.stripeMesh.setMatrixAt(b.mi, _m);
+        b.displayMesh.setMatrixAt(b.mi, _m);
       }
-      if (busLightMesh) busLightMesh.setMatrixAt(i, _m);
+      if (busHeadMesh) busHeadMesh.setMatrixAt(i, _m);
+      if (busTailMesh) busTailMesh.setMatrixAt(i, _m);
       if (beamMesh) {
         _bm.makeRotationY(yaw);
         _bm.scale(_bv.set(BEAM_W_BUS, 1, BEAM_LEN_BUS));
         _bm.setPosition(
-          px + Math.sin(yaw) * 6.3, pY + 0.14, -py + Math.cos(yaw) * 6.3);
+          px + Math.sin(yaw) * busFront, pY + 0.14, -py + Math.cos(yaw) * busFront);
         beamMesh.setMatrixAt(nLightCars + i, _bm);
       }
     }
-    trolMesh.instanceMatrix.needsUpdate = true;
-    tramMesh.instanceMatrix.needsUpdate = true;
-    stripeMesh.instanceMatrix.needsUpdate = true;
-    displayMesh.instanceMatrix.needsUpdate = true;
-    if (busLightMesh) busLightMesh.instanceMatrix.needsUpdate = true;
+    trolPaint.instanceMatrix.needsUpdate = true;
+    trolTrim.instanceMatrix.needsUpdate = true;
+    trolStripe.instanceMatrix.needsUpdate = true;
+    trolDisplay.instanceMatrix.needsUpdate = true;
+    tramPaint.instanceMatrix.needsUpdate = true;
+    tramTrim.instanceMatrix.needsUpdate = true;
+    if (busHeadMesh) busHeadMesh.instanceMatrix.needsUpdate = true;
+    if (busTailMesh) busTailMesh.instanceMatrix.needsUpdate = true;
     if (beamMesh) beamMesh.instanceMatrix.needsUpdate = true;
   }
 
@@ -2071,7 +2090,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
 
     const poolGeom = new THREE.PlaneGeometry(1, 1);
     poolGeom.rotateX(-Math.PI / 2);
-    const mkPoolMat = (color) => new THREE.MeshBasicMaterial({
+    const mkPoolMat = (color = '#ffffff') => new THREE.MeshBasicMaterial({
       map: poolTex, transparent: true, depthWrite: false, color,
       blending: THREE.AdditiveBlending, toneMapped: false,
     });
@@ -2256,17 +2275,6 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     treeSp.push(species);
     treeOwn.push(own != null ? own : -1);
     nTrees++;
-  }
-
-  function pointInRing(x, y, ring) {
-    let inside = false;
-    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-      const xi = ring[i][0], yi = ring[i][1];
-      const xj = ring[j][0], yj = ring[j][1];
-      if ((yi > y) !== (yj > y) &&
-          x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
-    }
-    return inside;
   }
 
   const crossPts = (data.crossings || []).filter((c) => c && c.length === 2);
@@ -2629,59 +2637,24 @@ export function createTraffic(THREE, scene, data, opts = {}) {
 
   // ----------------------------------------------------- parked cars in lots
 
-  // Static cars scattered through the `parking` areas (cars parked on the
-  // street itself are handled in the cars section above).
-  const lotSpots = [];
-  {
-    const lotAreas = (data.areas || []).filter(
-      (a) => a && a.cat === 'parking' &&
-        Array.isArray(a.ring) && a.ring.length >= 3);
-    for (const a of lotAreas) {
-      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-      for (const p of a.ring) {
-        if (p[0] < minX) minX = p[0];
-        if (p[0] > maxX) maxX = p[0];
-        if (p[1] < minY) minY = p[1];
-        if (p[1] > maxY) maxY = p[1];
-      }
-      const areaM2 = (maxX - minX) * (maxY - minY);
-      const want = Math.min(14, Math.max(2, Math.floor(areaM2 / 60)));
-      let placed = 0, tries = 0;
-      while (placed < want && tries < want * 12) {
-        tries++;
-        const x = minX + rng() * (maxX - minX);
-        const y = minY + rng() * (maxY - minY);
-        if (!pointInRing(x, y, a.ring)) continue;
-        // parking rings may touch roads - keep lot cars off carriageways
-        if (insideExtendedCarriageway(x, y, -1)) continue;
-        let clash = false;
-        for (const o of lotSpots) {
-          const dx = o.x - x, dy = o.y - y;
-          if (dx * dx + dy * dy < 5.5 * 5.5) { clash = true; break; }
-        }
-        if (clash) continue;
-        lotSpots.push({
-          x, y,
-          yaw: ((rng() * 4) | 0) * Math.PI / 2 + (rng() - 0.5) * 0.3,
-        });
-        placed++;
-      }
-    }
+  // The lot spots (and their {style, slot} assignments) were computed in the
+  // cars section so they share the per-style mesh pairs; place them here.
+  for (let i = 0; i < lotSpots.length; i++) {
+    const o = lotSpots[i];
+    const cm = carModels[o.style];
+    _m.makeRotationY(o.yaw);
+    _m.setPosition(o.x, 0.32, -o.y);
+    cm.paintMesh.setMatrixAt(o.slot, _m);
+    cm.trimMesh.setMatrixAt(o.slot, _m);
+    _col.set(models.colors.cars[(rng() * models.colors.cars.length) | 0]);
+    cm.paintMesh.setColorAt(o.slot, _col);
   }
-  if (lotSpots.length) {
-    const lotMesh = makeInstanced(buildCarGeometry(THREE), carMat,
-      lotSpots.length, 'traffic-parked-lots', false);
-    lotMesh.castShadow = true;
-    lotMesh.receiveShadow = true;
-    for (let i = 0; i < lotSpots.length; i++) {
-      _m.makeRotationY(lotSpots[i].yaw);
-      _m.setPosition(lotSpots[i].x, 0.32, -lotSpots[i].y);
-      lotMesh.setMatrixAt(i, _m);
-      _col.set(CAR_COLORS[(rng() * CAR_COLORS.length) | 0]);
-      lotMesh.setColorAt(i, _col);
-    }
-    lotMesh.instanceMatrix.needsUpdate = true;
-    if (lotMesh.instanceColor) lotMesh.instanceColor.needsUpdate = true;
+  for (const s of models.carStyles) {
+    const cm = carModels[s];
+    if (!cm) continue;
+    cm.paintMesh.instanceMatrix.needsUpdate = true;
+    cm.trimMesh.instanceMatrix.needsUpdate = true;
+    if (cm.paintMesh.instanceColor) cm.paintMesh.instanceColor.needsUpdate = true;
   }
 
   // ---------------------------------------------------- on-carriageway audit
@@ -2747,6 +2720,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       if (!visible) return;
       const step = Math.min(Math.max(dt || 0, 0), 0.1);
       simTime = typeof elapsedTime === 'number' ? elapsedTime : simTime + step;
+      models.update(simTime); // drives the people walk-cycle shader uTime
       updateCars(step);
       updatePeople(step);
       updateBuses(step);
@@ -2774,7 +2748,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       }
       for (let i = 0; i < nCars; i++) {
         const c = cars[i];
-        grab(carsMesh, i, 'car', i, {
+        grab(carModels[c.style].paintMesh, c.slot, 'car', i, {
           dir: c.dir, s: c.s, turn: !!c.turn, di: c.di,
         });
       }
@@ -2787,11 +2761,16 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     // day/night: car + bus lights, headlight beams, street lamps, light pools
     setNight(v) {
       night = !!v;
-      carHeadMesh.visible = night;
-      carTailMesh.visible = night;
+      for (const s of models.carStyles) {
+        const cm = carModels[s];
+        if (!cm) continue;
+        cm.headMesh.visible = night;
+        cm.tailMesh.visible = night;
+      }
       lampMesh.visible = night;
       if (beamMesh) beamMesh.visible = night;
-      if (busLightMesh) busLightMesh.visible = night;
+      if (busHeadMesh) busHeadMesh.visible = night;
+      if (busTailMesh) busTailMesh.visible = night;
       if (lampPostMesh) lampPostMesh.visible = night;
       if (poolMesh) poolMesh.visible = night;
       if (fillMesh) fillMesh.visible = night;
@@ -2815,6 +2794,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         if (d && typeof d.dispose === 'function') d.dispose();
       }
       disposables.length = 0;
+      models.dispose(); // frees every geometry/material models.js created
     },
   };
 }
