@@ -1268,15 +1268,16 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           }
           p = q + 1;
         }
-        // audit: kept strips that still sit on a parallel/overlapping ribbon
-        // (scene-data median overlaps; not crossings, left alone on purpose)
+        // audit: kept strips that still sit on ANOTHER road's carriageway as
+        // a CROSSING (same angle-gated rule as the trim above: parallel/median
+        // overlaps are left alone on purpose and not reported)
         for (let i = 0; i < n; i++) {
           if (trimmed[i]) continue;
           const dx = dirs[i][0], dy = dirs[i][1];
           const px = pts[i][0], py = pts[i][1];
           const nx = dy * sideSign, ny = -dx * sideSign;
           for (const o of [o0, (o0 + o1) / 2, o1]) {
-            if (insideExtendedCarriageway(px + nx * o, py + ny * o, ep.roadIdx)) {
+            if (insideExtendedCarriageway(px + nx * o, py + ny * o, ep.roadIdx, dx, dy)) {
               pavParallel++; break;
             }
           }

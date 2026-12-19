@@ -1548,14 +1548,17 @@ function applyRouteView(ref) {
   placeStreetCam(pts[i][0], -pts[i][1], dx, -dy);
 }
 
-// vedere la stradă spre terminusul de la Strada Dridu / Strada Pajurei
-// (hash #dridu): camera de pe Strada Pajurei, privind spre complexul
-// comercial unde traseul 86 își întoarce troleibuzul
+// vedere spre terminusul de la Strada Dridu / Strada Pajurei (hash #dridu):
+// de la nord-est, puţin deasul străzilor (scena 424, 296), privind spre
+// complexul comercial şi intersecția cu Strada Dridu (scena ~398, 262),
+// de unde se vede bucla de întors a troleibuzului 86
 function applyDriduView() {
-  // punct de vedere pe Pajurei (scena 312, 263), direcție spre terminus
-  // (scena ~353.2, 267.9); world coords: X = x, Z = -y
-  placeStreetCam(312, -263, 41.2, -4.9);
-  console.log('[paj] dridu view: camera pe Pajurei spre terminus');
+  // world coords: X = x, Z = -y
+  camera.position.set(424, 9, -296);
+  controls.target.set(398, 2, -262);
+  camera.lookAt(controls.target);
+  controls.update();
+  console.log('[paj] dridu view: de la nord-est spre intersecția Dridu/Pajurei și bucla 86');
 }
 
 // vedere la stradă pe o stradă rezidențială cu blocuri (hash #streetres):
