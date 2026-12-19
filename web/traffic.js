@@ -158,6 +158,58 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   const rng = mulberry32((opts.seed != null ? opts.seed : 20261218) >>> 0);
   const carTarget = opts.carCount != null ? opts.carCount : 340;
   const personTarget = opts.personCount != null ? opts.personCount : 340;
+
+  // Pajura outline (scene.json `boundary`: [[x,y],...]) — 22b: moving cars and
+  // walking people spawn/despawn OUTSIDE it.
+  const BND = Array.isArray(data.boundary) && data.boundary.length >= 3
+    ? data.boundary : null;
+  const insideBnd = (x, y) => !BND || pointInRing(x, y, BND);
+  const outsideBnd = (x, y) => !!BND && !pointInRing(x, y, BND);
+  // 22b: length of a path that lies inside the boundary (segment midpoints
+  // sampled against the ring) — used to weight spawn portals towards
+  // roads/footways that lead INTO Pajura, keeping the average inside density
+  // at the pre-22b level.
+  function pathInLen(path) {
+    if (!BND) return path.len;
+    let inL = 0;
+    for (let i = 0; i < path.n - 1; i++) {
+      const mx = (path.px[i] + path.px[i + 1]) * 0.5;
+      const my = (path.py[i] + path.py[i + 1]) * 0.5;
+      if (insideBnd(mx, my)) inL += path.segLen[i];
+    }
+    return inL;
+  }
+
+  // 22b: spawn/despawn event ledger. Every moving car / walker that (re)appears
+  // or vanishes is logged here with its kind and scene position; the check is
+  // that NO event lands inside the boundary except the allowed kinds (a person
+  // fading into a building door). Kinds: car-spawn, car-despawn, person-spawn,
+  // person-despawn, person-enter. Counts only (the sim can run for a long time).
+  const SIM_EVENT_KINDS = [
+    'car-spawn', 'car-despawn', 'person-spawn', 'person-despawn', 'person-enter',
+  ];
+  const simEvents = new Map(); // kind -> { inside, outside }
+  for (const k of SIM_EVENT_KINDS) simEvents.set(k, { inside: 0, outside: 0 });
+  // TEMP 22b: per-path walker teleport departures / arrivals (balance check)
+  const depTally = new Map();
+  const arrTally = new Map();
+  function logSpawnEvent(kind, x, y) {
+    const e = simEvents.get(kind);
+    if (!e) return;
+    if (insideBnd(x, y)) e.inside++; else e.outside++;
+  }
+
+  // 22b: building entrances (scene.json `entrances`: [[x,y],...]). A few
+  // walkers finish their walk by stepping off the footway to a door and
+  // shrinking there — the one allowed "disappear inside the boundary" case
+  // (at a door, never mid-street). ENTER_CHANCE of walkers get a door errand
+  // when a door sits close enough to their footway to actually reach.
+  const ENTRANCES = (Array.isArray(data.entrances) ? data.entrances : [])
+    .filter((e) => e && e.length === 2);
+  const ENTER_CHANCE = 1.0;    // fraction of walkers that consider a door
+  const ENTER_ASSIGN_R = 13.0; // m: door within this of the footway gets an errand
+  const ENTER_WALK_V = 1.6;    // m/s: step-off approach speed towards the door
+  const ENTER_FADE_T = 0.9;    // s: shrink duration once at the door
   const wireH = opts.wireHeight != null ? opts.wireHeight : BUS_WIRE_Y;
   const poleSpacing = opts.poleSpacing != null ? opts.poleSpacing : 30;
   const fakeTransit = opts.fakeTransit !== false;
@@ -486,6 +538,33 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     }
   }
 
+  // 22b: car spawn portals — drivable-road ends OUTSIDE the Pajura boundary.
+  // A moving car that reaches an outside end despawns and reappears at one of
+  // these road-end portals (outside the boundary), driving onto the road;
+  // ends inside the boundary keep the normal turn/hairpin (no pop in/out).
+  const carPortalAll = [];
+  driv.forEach((d, di) => {
+    const pn = d.path.n;
+    for (const flag of [0, 1]) {
+      const x = flag === 0 ? d.path.px[0] : d.path.px[pn - 1];
+      const y = flag === 0 ? d.path.py[0] : d.path.py[pn - 1];
+      if (!outsideBnd(x, y)) continue;
+      const p = { di, flag, x, y };
+      carPortalAll.push(p);
+    }
+  });
+  const carSpawnPortals = carPortalAll;
+  // 22b: which ends of which roads have a portal in the selection pool —
+  // a car at an end WITHOUT one (inside the boundary) keeps the normal
+  // turn/hairpin; every outside end is a portal, so nothing can vanish at
+  // an outside end and never come back (that would drain road counts).
+  const carPortalFlags = new Map(); // di -> Set of portal flags
+  for (const p of carSpawnPortals) {
+    let s = carPortalFlags.get(p.di);
+    if (!s) carPortalFlags.set(p.di, (s = new Set()));
+    s.add(p.flag);
+  }
+
   // Extended carriageway set: EVERY drivable road (regardless of length) plus
   // the trolleybus/tram corridors (hw 4.5 m). Used by the pavement trim and
   // the on-carriageway audit; `driv` (len >= 30) stays as-is for walkers.
@@ -626,6 +705,20 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     if (want[i] < cap[i]) { want[i]++; assigned++; }
     bi++;
   }
+
+  // 22b: spawn-portal weights. Each road's share of portal spawns is made
+  // proportional to its baseline car allocation (want), split evenly over
+  // that road's portals — so the per-road car counts relax back to the
+  // baseline distribution and the average density inside Pajura stays at the
+  // pre-22b level.
+  const perRoadPortals = new Map();
+  for (const p of carSpawnPortals) {
+    perRoadPortals.set(p.di, (perRoadPortals.get(p.di) || 0) + 1);
+  }
+  const portalW = carSpawnPortals.map(
+    (p) => Math.max(want[p.di], 1) / perRoadPortals.get(p.di));
+  let portalWSum = 0;
+  for (const w of portalW) portalWSum += w;
 
   // parked cars along residential streets
   const nParkTarget = Math.min(110, Math.round(carTarget * 0.28));
@@ -1390,6 +1483,37 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     }
   }
 
+  // 22b: move a moving car onto a spawn portal (a road end outside the
+  // boundary) so it drives back in; returns the portal, or null if none exist.
+  // Weighted by the road's baseline car share (see portalW).
+  function pickCarPortal() {
+    if (!carSpawnPortals.length) return null;
+    let r = rng() * portalWSum;
+    for (let i = 0; i < carSpawnPortals.length; i++) {
+      r -= portalW[i];
+      if (r <= 0) return carSpawnPortals[i];
+    }
+    return carSpawnPortals[carSpawnPortals.length - 1];
+  }
+  function applyCarPortal(c, portal) {
+    const d = driv[portal.di];
+    const old = roadCars[c.di];
+    const oi = old.indexOf(c);
+    if (oi >= 0) old.splice(oi, 1);
+    c.di = portal.di;
+    c.dir = portal.flag === 0 ? 1 : -1; // drive onto the road from the end
+    c.s = portal.flag === 0 ? 0.5 : d.path.len - 0.5;
+    c.seg = 0;
+    c.turn = null;
+    c.lane = Math.min(d.w * LANE_K, 3.4); // new road's lane offset
+    const limSeg = portal.flag === 0 ? 0 : d.path.n - 2;
+    c.v = c.speed * Math.min(1, d.lim[limSeg] || 1);
+    c.drawYaw = undefined; // re-init drawn yaw at the new spot (no spin/snap)
+    c.yawGapT = 0;
+    roadCars[c.di].push(c);
+    return portal;
+  }
+
   function updateCars(dt) {
     for (let i = 0; i < nCars; i++) {
       const c = cars[i];
@@ -1409,8 +1533,23 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         const acc = dv < 0 ? 5.5 : 1.8; // m/s^2 brake / accel
         c.v += Math.max(-acc * dt, Math.min(acc * dt, dv));
         c.s += c.dir * c.v * dt;
-        if (c.s >= d.path.len) startCarTurn(c, 1);
-        else if (c.s <= 0) startCarTurn(c, 0);
+        if (c.s >= d.path.len || c.s <= 0) {
+          // 22b: at an end that has a spawn portal (an outside end) the car
+          // despawns and reappears at a portal (outside, driving in); any
+          // other end keeps the smooth turn/hairpin. Never in/out inside.
+          const flag = c.s >= d.path.len ? 1 : 0;
+          const ex = flag === 1 ? d.path.px[d.path.n - 1] : d.path.px[0];
+          const ey = flag === 1 ? d.path.py[d.path.n - 1] : d.path.py[0];
+          const fs = carPortalFlags.get(c.di);
+          const portal = (fs && fs.has(flag)) ? pickCarPortal() : null;
+          if (portal) {
+            logSpawnEvent('car-despawn', ex, ey);
+            applyCarPortal(c, portal);
+            logSpawnEvent('car-spawn', portal.x, portal.y);
+          } else {
+            startCarTurn(c, flag);
+          }
+        }
       }
       writeCarMatrix(i, c, dt);
     }
@@ -1489,6 +1628,48 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       id: String(r.id != null ? r.id : ri),
     });
   });
+  // 22b: walker spawn portals — footway / pavement ends OUTSIDE the Pajura
+  // boundary. A walker that reaches an outside end despawns and reappears at
+  // one of these road-end portals (outside the boundary), walking onto the
+  // path; ends inside the boundary keep the normal turn-around (no pop in/out).
+  const personPortalAll = [];
+  function addPersonPortals(items, kind, standYOf) {
+    for (const item of items) {
+      const pn = item.path.n;
+      for (const flag of [0, 1]) {
+        const x = flag === 0 ? item.path.px[0] : item.path.px[pn - 1];
+        const y = flag === 0 ? item.path.py[0] : item.path.py[pn - 1];
+        if (!outsideBnd(x, y)) continue;
+        const p = { item, kind, flag, x, y, standY: standYOf(item) };
+        personPortalAll.push(p);
+      }
+    }
+  }
+  addPersonPortals(walkPaths, 'walk', (wp) => wp.y + 0.02);
+  addPersonPortals(edgePaths, 'edge', (ep) => ep.top + 0.01);
+  const personSpawnPortals = personPortalAll;
+  // 22b: which path ends have a portal in the selection pool — a walker at
+  // an end WITHOUT one (inside the boundary) turns around instead; every
+  // outside end is a portal, so no walker can vanish and never come back.
+  const personPortalFlags = new Map(); // path -> Set of portal flags
+  for (const p of personSpawnPortals) {
+    let s = personPortalFlags.get(p.item.path);
+    if (!s) personPortalFlags.set(p.item.path, (s = new Set()));
+    s.add(p.flag);
+  }
+  // 22b: portal weights — each path's share of walker spawns is proportional
+  // to its length (the baseline `distribute` rule), split evenly over that
+  // path's portals, so the average density inside Pajura stays put.
+  // 22b: weights are finalised after the baseline walker distribution
+  // (baseCount, see below). A walker leaves its path only at ends that have
+  // a pool portal (k of them; inside ends just turn around), so the outflow
+  // rate is count * k * v / (2 L); giving every portal of path i the weight
+  // base_i / L_i makes its inflow share k * base_i / L, and the per-path
+  // counts relax back to the baseline distribution — same average density
+  // inside Pajura.
+  const baseCount = new Map(); // path item -> baseline walker count
+  const personPortalW = personSpawnPortals.map(() => 0);
+  let personPortalWSum = 0;
   // streets with pavement tree rows (also get a pavement strip, so the rows
   // of trees stand on the pavement like in a green city)
   const treeRoads = [];
@@ -1580,6 +1761,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     for (let i = 0; i < walkPaths.length; i++) {
       const wp = walkPaths[i];
       const n = counts[i];
+      baseCount.set(wp, n);
       if (!n) continue;
       const spacing = wp.path.len / n;
       for (let k = 0; k < n; k++) {
@@ -1621,6 +1803,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     for (let ei = 0; ei < edgePaths.length; ei++) {
       const ep = edgePaths[ei];
       const n = edgeCounts[ei];
+      baseCount.set(ep, n);
       if (!n) continue;
       const spacing = ep.path.len / n;
       for (let k = 0; k < n; k++) {
@@ -1654,6 +1837,21 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       }
     }
   }
+  // 22b: finalise person portal weights from the baseline counts (see the
+  // note at personPortalW above). A walker leaves its path only at ends that
+  // have a pool portal (k of them — inside ends just turn around), so
+  // the outflow rate is count * k * v / (2 L); giving every portal of path i
+  // the weight base_i / L_i makes path i's inflow share k * base_i / L, and
+  // the per-path counts relax back to the baseline distribution — same
+  // average density inside Pajura.
+  for (let i = 0; i < personSpawnPortals.length; i++) {
+    const p = personSpawnPortals[i];
+    const pth = p.item.path;
+    const base = baseCount.get(p.item) || 0;
+    personPortalW[i] = base / Math.max(pth.len, 1);
+    personPortalWSum += personPortalW[i];
+  }
+
   {
     // People waiting at/near the stops: they stand on the pavement between
     // the kerb and the shelter, shifting in place. Without them the stops
@@ -1723,6 +1921,76 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     }
   }
 
+  // 22b: door errands. A fraction of the walkers pick a nearby building door
+  // as their destination; when their walk brings them within ENTER_REACH of
+  // it they glide into the door and shrink (updatePeople). Only doors that a
+  // walker's actual line (path + lateral offset) passes close to are picked,
+  // so a fade always happens at a door, never mid-street. Doors on a
+  // carriageway are never used.
+  const doorIdx = [];
+  for (let ei = 0; ei < ENTRANCES.length; ei++) {
+    const e = ENTRANCES[ei];
+    if (!insideCarriageway(e[0], e[1], 0.5)) doorIdx.push(ei);
+  }
+  // Arc length of the point on `path` closest to (x, y) (scene coords).
+  function projectOnPath(path, x, y) {
+    let best = 0, bestD = Infinity;
+    for (let i = 0; i < path.n - 1; i++) {
+      const ax = path.px[i], ay = path.py[i];
+      const dx = path.px[i + 1] - ax, dy = path.py[i + 1] - ay;
+      const L2 = dx * dx + dy * dy;
+      let t = L2 > 1e-12 ? ((x - ax) * dx + (y - ay) * dy) / L2 : 0;
+      if (t < 0) t = 0; else if (t > 1) t = 1;
+      const qx = ax + dx * t - x, qy = ay + dy * t - y;
+      const d = qx * qx + qy * qy;
+      if (d < bestD) { bestD = d; best = path.cum[i] + Math.sqrt(L2) * t; }
+    }
+    return best;
+  }
+
+  // Pick the nearest reachable door for a walker's current line (path +
+  // lateral offset); returns false when no door is within ENTER_ASSIGN_R or
+  // the approach would cross a carriageway (door on the other side).
+  // A walker only considers a door when its path HAS an outside-end portal:
+  // entering a building teleports the walker to a portal, and on a path
+  // without any portal that would move it off its footway for good (draining
+  // inside density); such walkers simply never enter.
+  function assignErrand(p) {
+    if (!doorIdx.length || p.wait) return false;
+    const pth = p.path;
+    let hasPortal = false;
+    for (const q of personSpawnPortals)
+      if (q.item.path === pth) { hasPortal = true; break; }
+    if (!hasPortal) return false;
+    const n = Math.max(2, Math.ceil(pth.len / 2));
+    let bestEi = -1, bestD = ENTER_ASSIGN_R, bx = 0, by = 0;
+    for (const ei of doorIdx) {
+      const e = ENTRANCES[ei];
+      for (let k = 0; k <= n; k++) {
+        const seg = posAt(pth, k / n * pth.len, 0, _P);
+        const dx = pth.segDX[seg], dy = pth.segDY[seg];
+        const wx = _P.x + dy * p.off, wy = _P.y - dx * p.off;
+        const d = Math.hypot(e[0] - wx, e[1] - wy);
+        if (d < bestD) { bestD = d; bestEi = ei; bx = wx; by = wy; }
+      }
+    }
+    if (bestEi < 0) return false;
+    // the step-off approach must not cross a carriageway
+    const e = ENTRANCES[bestEi];
+    for (let k = 1; k < 6; k++) {
+      const t = k / 6;
+      if (insideExtendedCarriageway(
+        bx + (e[0] - bx) * t, by + (e[1] - by) * t, -1)) return false;
+    }
+    p.errand = bestEi;
+    return true;
+  }
+  for (const p of people) {
+    if (p.errand != null) continue;
+    if (rng() >= ENTER_CHANCE) continue;
+    assignErrand(p);
+  }
+
   const nPeople = people.length;
   // body/head/bag InstancedMeshes sharing the models.js person geometry and
   // its walk-cycle material; ~30% carry a tote (the rest get a zero-scale
@@ -1770,16 +2038,137 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   // zero-scale matrix for the people without a bag (bag mesh keeps nPeople
   // instances so the walk attributes line up; hidden ones collapse to zero)
   const _mZero = new THREE.Matrix4().makeScale(0, 0, 0);
+  // 22b: move a walker onto a spawn portal (a footway end outside the
+  // boundary) so it walks back in; returns the portal, or null if none exist.
+  // Weighted to preserve the baseline per-path counts (see personPortalW).
+  // With `preferPath` (a door-entry respawn) the walker re-appears on its OWN
+  // path when that path has an outside-end portal — the door fade must not
+  // move the walker off its footway, or inside density would drain away.
+  function pickPersonPortal(preferPath) {
+    if (!personSpawnPortals.length) return null;
+    if (preferPath) {
+      let n = 0;
+      for (const p of personSpawnPortals) if (p.item.path === preferPath) n++;
+      if (n) {
+        let r = rng() * n;
+        for (const p of personSpawnPortals) {
+          if (p.item.path !== preferPath) continue;
+          if (--r < 0) return p;
+        }
+        // unreachable; keep the compiler quiet
+      }
+    }
+    let r = rng() * personPortalWSum;
+    for (let i = 0; i < personSpawnPortals.length; i++) {
+      r -= personPortalW[i];
+      if (r <= 0) return personSpawnPortals[i];
+    }
+    return personSpawnPortals[personSpawnPortals.length - 1];
+  }
+  function applyPersonPortal(p, portal) {
+    p.roadIdx = portal.item.roadIdx != null ? portal.item.roadIdx : -1;
+    p.path = portal.item.path;
+    p.y = portal.standY;
+    p.dir = portal.flag === 0 ? 1 : -1; // walk onto the path from the end
+    p.s = portal.flag === 0 ? 1 : portal.item.path.len - 1;
+    p.seg = 0;
+    p.enter = null; // done entering: back to walking
+    if (portal.kind === 'edge') {
+      const side = rng() < 0.5 ? 1 : -1;
+      p.off = side * (portal.item.w / 2 + WALKER_KERB - 0.1 + rng() * 1.3);
+    } else {
+      p.off = (rng() - 0.5) * 2 * Math.max(portal.item.w / 2 - 0.7, 0.2);
+    }
+    return portal;
+  }
+
   function updatePeople(dt) {
     for (let i = 0; i < nPeople; i++) {
       const p = people[i];
       if (p.wait) {
         // stand roughly in place, swaying a little
         p.s = p.s0 + Math.sin(simTime * p.bobF + p.phase) * 0.4;
+      } else if (p.enter) {
+        // 22b: building entry, two phases — (0) step off the footway towards
+        // the door at walking pace, (1) shrink AT the door, then the walker
+        // is gone (respawned outside to keep the population).
+        const en = p.enter;
+        if (en.phase === 0) {
+          en.ta += dt;
+          if (en.ta * ENTER_WALK_V >= en.D) { en.phase = 1; en.tf = 0; }
+        } else {
+          en.tf += dt / ENTER_FADE_T;
+          if (en.tf >= 1) {
+            logSpawnEvent('person-enter', en.x, en.y);
+            const portal = pickPersonPortal(p.path);
+            if (portal) {
+              const oldP = p.path;
+              applyPersonPortal(p, portal);
+              depTally.set(oldP, (depTally.get(oldP) || 0) + 1);
+              arrTally.set(p.path, (arrTally.get(p.path) || 0) + 1);
+              logSpawnEvent('person-spawn', portal.x, portal.y);
+              // the errand is done: pick a new door for the new walk
+              p.errand = null;
+              assignErrand(p);
+            } else {
+              p.enter = null; // no portals: just resume walking in place
+            }
+          }
+        }
       } else {
         p.s += p.dir * p.speed * dt;
-        if (p.s >= p.path.len - 0.3) { p.s = p.path.len - 0.3; p.dir = -1; }
-        else if (p.s <= 0.3) { p.s = 0.3; p.dir = 1; }
+        if (p.s >= p.path.len - 0.3 || p.s <= 0.3) {
+          // 22b: at a path end that has a spawn portal (an outside end) the
+          // walker despawns and reappears at a portal (outside, walking in);
+          // any other end it turns around (a turn, not a pop in/out).
+          const flag = p.s >= p.path.len - 0.3 ? 1 : 0;
+          const pn = p.path.n;
+          const ex = flag === 1 ? p.path.px[pn - 1] : p.path.px[0];
+          const ey = flag === 1 ? p.path.py[pn - 1] : p.path.py[0];
+          const fs = personPortalFlags.get(p.path);
+          const portal = (fs && fs.has(flag)) ? pickPersonPortal() : null;
+          if (portal) {
+            logSpawnEvent('person-despawn', ex, ey);
+            depTally.set(p.path, (depTally.get(p.path) || 0) + 1);
+            applyPersonPortal(p, portal);
+            arrTally.set(p.path, (arrTally.get(p.path) || 0) + 1);
+            logSpawnEvent('person-spawn', portal.x, portal.y);
+            // new path: the old door errand (if any) is re-picked for it
+            p.errand = null;
+            assignErrand(p);
+          } else if (flag === 1) { p.s = p.path.len - 0.3; p.dir = -1; }
+          else { p.s = 0.3; p.dir = 1; }
+        } else if (p.errand != null) {
+          // 22b: heading for a building door — walk to the door's frontage
+          // (its projection on the current path), then step off the footway
+          // and enter; the shrink itself happens AT the door, never
+          // mid-street. The projection is cached per path (walkers change
+          // path when they respawn outside).
+          const e = ENTRANCES[p.errand];
+          if (e) {
+            if (p.errPath !== p.path) {
+              p.errPath = p.path;
+              p.errS = projectOnPath(p.path, e[0], e[1]);
+            }
+            const gap = (p.errS - p.s) * p.dir; // > 0 while walking towards it
+            if (gap >= 0 && gap <= 1.5) {
+              const seg = posAt(p.path, p.s, p.seg, _P);
+              const dx = p.path.segDX[seg], dy = p.path.segDY[seg];
+              const wx = _P.x + dy * p.off, wy = _P.y - dx * p.off;
+              const tdx = e[0] - wx, tdy = e[1] - wy; // scene-coords vector
+              const dist = Math.hypot(tdx, tdy);
+              if (dist > 1e-6 && dist <= ENTER_ASSIGN_R + 1.5) {
+                p.enter = {
+                  phase: 0, ta: 0, tf: 0, D: dist,
+                  ux: tdx / dist, uz: -tdy / dist, // world unit vector
+                  wx0: wx, wz0: -wy, x: e[0], y: e[1],
+                };
+              } else if (dist > ENTER_ASSIGN_R + 3) {
+                p.errand = null; // door out of reach on this path: give up
+              }
+            }
+          }
+        }
       }
       const seg = posAt(p.path, p.s, p.seg, _P);
       p.seg = seg;
@@ -1787,9 +2176,26 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       // fixed side of the street: the offset uses the segment direction only
       const rx = dy * p.off, ry = -dx * p.off;
       const yaw = Math.atan2(dx * p.dir, -dy * p.dir);
+      let px = _P.x + rx, py = p.y, pz = -(_P.y + ry);
+      let scale = 1, yawD = yaw;
+      if (p.enter) {
+        // 22b: phase 0 steps off the footway towards the door (facing it);
+        // phase 1 shrinks AT the door — the fade never happens mid-street.
+        const en = p.enter;
+        yawD = Math.atan2(en.ux, -en.uz);
+        if (en.phase === 0) {
+          const step = Math.min(en.D, en.ta * ENTER_WALK_V);
+          px = en.wx0 + en.ux * step;
+          pz = en.wz0 + en.uz * step;
+        } else {
+          px = en.x; pz = -en.y;
+          scale = Math.max(0, 1 - en.tf);
+        }
+      }
       // the walk shader adds the vertical bob / idle sway (aMove/aPhase)
-      _m.makeRotationY(yaw);
-      _m.setPosition(_P.x + rx, p.y, -(_P.y + ry));
+      _m.makeRotationY(yawD);
+      if (scale < 1) _m.scale(_bv.set(scale, scale, scale));
+      _m.setPosition(px, py, pz);
       bodyMesh.setMatrixAt(i, _m);
       headMesh.setMatrixAt(i, _m);
       bagMesh.setMatrixAt(i, p.bag ? _m : _mZero);
@@ -3709,6 +4115,127 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         if (b.rearMesh) out.push({ kind: 'bus-rear', i, yaw: b.tr.th, v: b.v });
       }
       return out;
+    },
+    // 22b: live counts split by the Pajura boundary (moving cars / walkers /
+    // stop waiters / parked cars), for the spawn-outside density check.
+    debugDensity() {
+      let carIn = 0, carOut = 0, perIn = 0, perOut = 0, wait = 0, parked = 0;
+      for (const c of cars) {
+        if (c.parked) { parked++; continue; }
+        let x, y;
+        if (c.turn) {
+          posAt(c.turn.path, c.turn.s, 0, _P);
+          x = _P.x; y = _P.y;
+        } else {
+          const d = driv[c.di];
+          posAt(d.path, c.s, c.seg, _P);
+          x = _P.x; y = _P.y;
+        }
+        if (insideBnd(x, y)) carIn++; else carOut++;
+      }
+      for (const p of people) {
+        if (p.wait) { wait++; continue; }
+        const seg = posAt(p.path, p.s, p.seg, _P);
+        const dx = p.path.segDX[seg], dy = p.path.segDY[seg];
+        const x = _P.x + dy * p.off, y = _P.y - dx * p.off;
+        if (insideBnd(x, y)) perIn++; else perOut++;
+      }
+      return {
+        carIn, carOut, perIn, perOut, wait, parked,
+        cars: nCars, people: nPeople, boundary: !!BND,
+      };
+    },
+    // 22b: spawn/despawn event ledger (kind -> { inside, outside }). The check
+    // is that no event lands inside the boundary except `person-enter` (a
+    // walker fading into a building door).
+    debugEvents() {
+      const out = {};
+      for (const [k, e] of simEvents) out[k] = { inside: e.inside, outside: e.outside };
+      return out;
+    },
+    // 22b: door-errand coverage (how many walkers target a door, how many
+    // doors are usable at all) — diagnostic for the building-entry fade.
+    debugErrands() {
+      let assigned = 0, entering = 0;
+      for (const p of people) {
+        if (p.errand != null) assigned++;
+        if (p.enter) entering++;
+      }
+      // TEMP 22b: gate diagnostics
+      let withPortal = 0, nearDoor = 0;
+      for (const p of people) {
+        if (p.wait) continue;
+        let has = false;
+        for (const q of personSpawnPortals)
+          if (q.item.path === p.path) { has = true; break; }
+        if (has) withPortal++;
+      }
+      for (const p of people) {
+        if (p.wait || p.errand != null) continue;
+        if (assignErrand({ ...p, wait: false, path: p.path })) nearDoor++;
+      }
+      return { assigned, entering, doors: doorIdx.length,
+        entrances: ENTRANCES.length, withPortal, nearDoor };
+    },
+    // TEMP 22b: per-path baseline vs actual walker counts — find which paths
+    // lose/gain walkers vs the pre-22b distribution.
+    debugPaths22b() {
+      const items = walkPaths.concat(edgePaths);
+      const act = new Map();
+      let walkers = 0;
+      for (const p of people) {
+        if (p.wait) continue;
+        walkers++;
+        act.set(p.path, (act.get(p.path) || 0) + 1);
+      }
+      let predIn = 0, baseIn = 0;
+      const diffs = [];
+      for (const it of items) {
+        const b = baseCount.get(it) || 0;
+        const a = act.get(it.path) || 0;
+        const inF = pathInLen(it.path) / Math.max(it.path.len, 1);
+        predIn += a * inF; baseIn += b * inF;
+        const contrib = (a - b) * inF;
+        if (Math.abs(contrib) > 0.15) {
+          let kFar = 0;
+          for (const pt of personSpawnPortals) if (pt.item === it) kFar++;
+          diffs.push({
+            id: it.id || ('r' + it.roadIdx), len: +it.path.len.toFixed(0),
+            base: b, act: a, inF: +inF.toFixed(2), d: +contrib.toFixed(2),
+            dep: depTally.get(it.path) || 0, arr: arrTally.get(it.path) || 0,
+            kFar,
+          });
+        }
+      }
+      diffs.sort((x, y) => Math.abs(y.d) - Math.abs(x.d));
+      return {
+        walkers, predIn: +predIn.toFixed(1), baseIn: +baseIn.toFixed(1),
+        nDiff: diffs.length, top: diffs.slice(0, 18),
+      };
+    },
+    // TEMP 22b: min distance from each entrance to any footway/pavement
+    // centreline (sorted) — used to pick the errand-assignment radius.
+    debugDoors() {
+      const items = walkPaths.concat(edgePaths);
+      const out = [];
+      for (const e of ENTRANCES) {
+        let best = Infinity;
+        for (const it of items) {
+          const pth = it.path;
+          for (let i = 0; i < pth.n - 1; i++) {
+            const ax = pth.px[i], ay = pth.py[i];
+            const bx = pth.px[i + 1], by = pth.py[i + 1];
+            const dx = bx - ax, dy = by - ay;
+            const L2 = dx * dx + dy * dy;
+            let t = L2 > 1e-12 ? ((e[0] - ax) * dx + (e[1] - ay) * dy) / L2 : 0;
+            if (t < 0) t = 0; else if (t > 1) t = 1;
+            const d = Math.hypot(ax + dx * t - e[0], ay + dy * t - e[1]);
+            if (d < best) best = d;
+          }
+        }
+        out.push(+best.toFixed(1));
+      }
+      return out.sort((a, b) => a - b);
     },
     setVisible(v) {
       visible = !!v;
