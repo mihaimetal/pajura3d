@@ -226,6 +226,18 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     return i;
   }
 
+  // Heading at a path position with the neighbouring segment directions
+  // blended by t: the rendered yaw stays continuous across segment
+  // boundaries even where a fillet arc is sampled coarsely — taking the
+  // current segment's direction alone would snap the heading by up to
+  // 0.5/R rad at every boundary of a tight arc.
+  function pathYaw(path, seg, t, dir) {
+    const s1 = seg + 1 < path.n - 1 ? seg + 1 : seg;
+    const dx = path.segDX[seg] + (path.segDX[s1] - path.segDX[seg]) * t;
+    const dy = path.segDY[seg] + (path.segDY[s1] - path.segDY[seg]) * t;
+    return Math.atan2(dx * dir, -dy * dir);
+  }
+
   // Resample a scene polyline [[x,y],...] at ~`step` m intervals (endpoints kept).
   function resamplePoly(pts, step) {
     const path = makePath(pts);
@@ -272,6 +284,114 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     return cur;
   }
 
+  // Corner filleting: replace every sharp interior vertex of a scene polyline
+  // with a circular arc of radius R (clamped so the tangent points stay on
+  // the neighbouring segments), then resample at ~`step` m. Endpoints are
+  // kept exactly (junction hand-offs read them); vertices that are already
+  // straight (< MIN_ANG) or U-turns are left alone. The result is a smooth
+  // polyline: vehicles interpolated along it never snap their heading.
+  const FILLET_MIN_ANG = 0.10; // rad (~6 deg): don't touch near-straight vertices
+  function filletPoly(pts, R, step) {
+    if (!pts || pts.length < 3) return pts ? pts.map((p) => [p[0], p[1]]) : [];
+    const n = pts.length;
+    const out = [[pts[0][0], pts[0][1]]];
+    for (let i = 1; i < n - 1; i++) {
+      const p0 = pts[i - 1], p1 = pts[i], p2 = pts[i + 1];
+      const ax = p1[0] - p0[0], ay = p1[1] - p0[1];
+      const bx = p2[0] - p1[0], by = p2[1] - p1[1];
+      const la = Math.hypot(ax, ay), lb = Math.hypot(bx, by);
+      if (la < 1e-6 || lb < 1e-6) continue;
+      const ux = ax / la, uy = ay / la, vx = bx / lb, vy = by / lb;
+      const dot = Math.max(-1, Math.min(1, ux * vx + uy * vy));
+      const ang = Math.acos(dot); // turn angle at the vertex
+      if (ang < FILLET_MIN_ANG || ang > Math.PI - 0.08) {
+        // near-straight (or U-turn): keep the raw vertex as-is, so the
+        // polyline keeps its shape instead of cutting a chord across it
+        const last = out[out.length - 1];
+        if (Math.hypot(p1[0] - last[0], p1[1] - last[1]) > 1e-6) {
+          out.push([p1[0], p1[1]]);
+        }
+        continue;
+      }
+      // tangent distance, clamped by the neighbouring segment lengths
+      const d = Math.min(R * Math.tan(ang / 2), la * 0.49, lb * 0.49);
+      const re = d / Math.tan(ang / 2); // effective radius
+      const t1x = p1[0] - ux * d, t1y = p1[1] - uy * d;
+      const t2x = p1[0] + vx * d, t2y = p1[1] + vy * d;
+      // arc centre: left of u when turning left (cross > 0), right otherwise
+      const cross = ux * vy - uy * vx;
+      const nx = cross > 0 ? -uy : uy, ny = cross > 0 ? ux : -ux;
+      const cx = t1x + nx * re, cy = t1y + ny * re;
+      const a0 = Math.atan2(t1y - cy, t1x - cx);
+      let a1 = Math.atan2(t2y - cy, t2x - cx);
+      // sweep = ang, in the turn direction (shortest way from a0)
+      let da = a1 - a0;
+      while (da > Math.PI) da -= 2 * Math.PI;
+      while (da < -Math.PI) da += 2 * Math.PI;
+      a1 = a0 + da;
+      const last = out[out.length - 1];
+      if (Math.hypot(t1x - last[0], t1y - last[1]) > 1e-6) out.push([t1x, t1y]);
+      const ns = Math.max(2, Math.ceil(Math.abs(da) * re / step));
+      for (let k = 1; k <= ns; k++) {
+        const a = a0 + da * (k / ns);
+        out.push([cx + Math.cos(a) * re, cy + Math.sin(a) * re]);
+      }
+    }
+    const lp = pts[n - 1], last = out[out.length - 1];
+    if (Math.hypot(lp[0] - last[0], lp[1] - last[1]) > 1e-6) {
+      out.push([lp[0], lp[1]]);
+    }
+    return resamplePoly(out, step);
+  }
+
+  // Per-vertex speed-limit factor from path curvature: 1 on straights,
+  // ~sqrt(R/35) through arcs, so vehicles brake into a corner and
+  // accelerate out instead of taking it at full speed. The sqrt profile
+  // keeps the per-step heading change inside the 0.15 rad budget on ANY
+  // radius (dtheta/step = v*dt/R <= V*dt/sqrt(35*R)); the linear term
+  // 0.275*R caps the rate at V*0.275/30 ~ 0.096 rad/step for tiny arcs
+  // (R < 0.38 m, where the sqrt term would exceed it). The curvature
+  // estimate uses a +/-1 SEGMENT window (not metres): a fillet arc can be
+  // shorter than any metre-scale window, and averaging across the
+  // adjoining straights would read the radius far too large. Two passes
+  // then cap each vertex by what is reachable downstream AND upstream
+  // with one step of braking at the weakest brake (4.5 m/s^2 buses), so
+  // the accel-limited speed controller never overshoots into an arc
+  // faster than the limit — in either travel direction.
+  function curvatureLimits(path, step) {
+    const n = path.n;
+    const lim = new Float64Array(n);
+    const j = 1; // +/- one resampled segment (~0.5 m): local curvature
+    const head = new Float64Array(n);
+    for (let i = 0; i < n - 1; i++) {
+      head[i] = Math.atan2(path.segDX[i], -path.segDY[i]);
+    }
+    head[n - 1] = head[n - 2] || 0;
+    for (let i = 0; i < n; i++) {
+      const ia = Math.max(0, i - j), ib = Math.min(n - 1, i + j);
+      let dth = head[ib] - head[ia];
+      while (dth > Math.PI) dth -= 2 * Math.PI;
+      while (dth < -Math.PI) dth += 2 * Math.PI;
+      const ds = path.cum[ib] - path.cum[ia];
+      const k = ds > 1e-6 ? Math.abs(dth) / ds : 0;
+      const rad = k > 1e-6 ? 1 / k : 1e9;
+      lim[i] = Math.min(1, Math.sqrt(rad / 35), 0.275 * rad);
+    }
+  // Discrete braking feasibility: the speed controllers shed at most
+  // brake*dt m/s per 1/30 s step, so consecutive limits may differ by at
+  // most brake*dt/V in factor space (weakest brake 4.5 m/s^2, top speed
+  // 10.5 m/s). A vehicle tracking lim[i+1] can then always reach lim[i]
+  // in time — no overshoot into an arc, in either travel direction.
+  const drop = 4.5 / 30 / 10.5;
+  for (let i = n - 2; i >= 0; i--) {
+    if (lim[i] > lim[i + 1] + drop) lim[i] = lim[i + 1] + drop;
+  }
+  for (let i = 1; i < n - 1; i++) {
+    if (lim[i] > lim[i - 1] + drop) lim[i] = lim[i - 1] + drop;
+  }
+  return lim;
+  }
+
   // nearest-road queries (wire heights, pole offsets, route elevations)
   const segAX = [], segAY = [], segBX = [], segBY = [], segR = [];
   allRoads.forEach((r, ri) => {
@@ -314,11 +434,14 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   allRoads.forEach((r, ri) => {
     if (!r.pts || r.pts.length < 2) return;
     if (!isDrivable(r.kind)) return;
-    const path = makePath(r.pts);
+    // cars round every bend on a fillet arc (R 5-8 m) + 0.5 m resample, so
+    // the heading interpolates smoothly; `lim` = curvature speed limits
+    const path = makePath(filletPoly(r.pts, 6.5, 0.5));
     if (path.len < 30) return;
     driv.push({
       roadIdx: ri, kind: r.kind, id: String(r.id != null ? r.id : ri),
       w: Math.max(r.w || 4, 3), path, y: ribbonY[ri],
+      lim: curvatureLimits(path, 0.5),
       links: [[], []], // per endpoint: connected roads
     });
   });
@@ -438,6 +561,9 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   // -------------------------------------------------------------- shared scratch
 
   const _m = new THREE.Matrix4();
+  // separate scratch for the articulated rear-section matrix (updateBuses
+  // needs _m for the front body at the same time)
+  const _m2 = new THREE.Matrix4();
   const _v = new THREE.Vector3();
   const _col = new THREE.Color();
   // separate scratch for the vehicle light beams (writeCarMatrix/updateBuses
@@ -547,7 +673,11 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       const c = {
         parked: false, di, s,
         dir: rng() < 0.5 ? 1 : -1,
-        lane, speed, seg: 0,
+        lane, speed,
+        // spawn at the curvature-limit speed for the spawn point, so a car
+        // never starts faster than the accel-limited controller can hold
+        v: speed * Math.min(1, d.lim[segAt(d.path, s, 0)] || 1),
+        seg: 0,
       };
       cars.push(c);
       roadCars[di].push(c);
@@ -717,29 +847,94 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     }
   }
 
-  // place a car instance (also used once for the parked ones)
-  function writeCarMatrix(i, c) {
+  // 22a3 heading slew: the DRAWN yaw may only chase the path yaw at a
+  // bounded rate, so a sharp path flip (or a coarse step) can never snap the
+  // car body / lights / beam in one frame. The position stays on the path;
+  // only the orientation lags, and it always converges.
+  const YAW_SLEW_RATE = 2.2;    // rad/s (~0.073 rad per 1/30 s step)
+  const YAW_GAP_SNAP = 1.2;     // rad: a gap this wide means a path flip
+  const YAW_GAP_SNAP_T = 1.0;   // s the gap must persist before a snap is allowed
+  const _fv = new THREE.Vector3();
+  const _frustum = new THREE.Frustum();
+  const _projView = new THREE.Matrix4();
+
+  // True when the world point is outside the camera frustum. traffic.js gets
+  // no camera of its own; the app publishes one through its debug hook. With
+  // no camera to test against we must assume the car is visible and never
+  // snap (plain slewing still converges at YAW_SLEW_RATE).
+  function carOffscreen(wx, wy, wz) {
+    const dbg = typeof window !== 'undefined' && window.__pajDebug;
+    const cam = dbg && dbg.camera;
+    if (!cam) return false;
+    _projView.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+    _frustum.setFromProjectionMatrix(_projView);
+    return !_frustum.containsPoint(_fv.set(wx, wy, wz));
+  }
+
+  // place a car instance (also used once for the parked ones). dt bounds how
+  // fast the drawn yaw may chase the path yaw; omitted (the parked setup
+  // pass) it only initialises drawYaw.
+  function writeCarMatrix(i, c, dt) {
     let yaw, wx, wy, wz;
     if (c.turn) {
-      // mid-turn: position + heading from the Bézier path, height lerped
+      // mid-turn: position + heading from the turn path, height lerped
       const t = c.turn;
       const seg = posAt(t.path, t.s, t.seg, _P);
       t.seg = seg;
-      const dx = t.path.segDX[seg], dy = t.path.segDY[seg];
-      yaw = Math.atan2(dx, -dy);
+      yaw = pathYaw(t.path, seg, _P.t, 1);
       const f = t.path.len > 1e-9 ? t.s / t.path.len : 1;
       wx = _P.x; wz = -_P.y; wy = t.y0 + (t.y1 - t.y0) * f;
     } else {
       const d = driv[c.di];
       const seg = posAt(d.path, c.s, c.seg, _P);
       c.seg = seg;
-      const dx = d.path.segDX[seg], dy = d.path.segDY[seg];
-      yaw = Math.atan2(dx * c.dir, -dy * c.dir);
+      // Blend the neighbouring segment directions exactly like pathYaw does
+      // (22a3): the lane offset below must stay continuous across vertices,
+      // else the car's lateral position snaps by 2*lane*sin(dtheta/2) -- up
+      // to ~0.5 m along the heading at every sampled bend of the polyline.
+      const s1 = seg + 1 < d.path.n - 1 ? seg + 1 : seg;
+      let dx = d.path.segDX[seg] + (d.path.segDX[s1] - d.path.segDX[seg]) * _P.t;
+      let dy = d.path.segDY[seg] + (d.path.segDY[s1] - d.path.segDY[seg]) * _P.t;
+      const il = 1 / (Math.hypot(dx, dy) || 1);
+      dx *= il; dy *= il;
+      yaw = pathYaw(d.path, seg, _P.t, c.dir);
       // right of heading (scene) = dir * (dy, -dx); world Z = -sceneY
       const rx = dy * c.lane * c.dir, ry = -dx * c.lane * c.dir;
       wx = _P.x + rx; wy = d.y + 0.02; wz = -(_P.y + ry);
     }
-    _m.makeRotationY(yaw);
+    // Slew the drawn yaw towards the path yaw along the shortest angle, at
+    // most YAW_SLEW_RATE*dt per step (same rate when stopped). Initialised
+    // to the path yaw on the first write (spawn), so new cars never spin. A
+    // gap stuck above YAW_GAP_SNAP for more than YAW_GAP_SNAP_T seconds
+    // (rare: a path flip) snaps only while the car is outside the camera
+    // frustum, else it keeps slewing.
+    c.pathYaw = yaw; // recorded for debugHeadings() diagnostics
+    if (c.drawYaw === undefined) {
+      c.drawYaw = yaw;
+      c.yawGapT = 0;
+    } else {
+      let dd = yaw - c.drawYaw;
+      while (dd > Math.PI) dd -= 2 * Math.PI;
+      while (dd < -Math.PI) dd += 2 * Math.PI;
+      const maxStep = YAW_SLEW_RATE * (dt || 0);
+      // the snap timer only runs while the gap is genuinely wide (> 1.2 rad)
+      c.yawGapT = Math.abs(dd) > YAW_GAP_SNAP
+        ? (c.yawGapT || 0) + (dt || 0) : 0;
+      if (Math.abs(dd) <= maxStep) {
+        c.drawYaw = yaw;
+        c.yawGapT = 0;
+      } else {
+        c.drawYaw += dd > 0 ? maxStep : -maxStep;
+        if (c.yawGapT > YAW_GAP_SNAP_T && carOffscreen(wx, wy, wz)) {
+          c.drawYaw = yaw;
+          c.yawGapT = 0;
+        }
+      }
+      if (c.drawYaw > Math.PI) c.drawYaw -= 2 * Math.PI;
+      else if (c.drawYaw < -Math.PI) c.drawYaw += 2 * Math.PI;
+    }
+    const dyaw = c.drawYaw;
+    _m.makeRotationY(dyaw);
     _m.setPosition(wx, wy, wz);
     const cm = carModels[c.style];
     cm.paintMesh.setMatrixAt(c.slot, _m);
@@ -749,10 +944,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       cm.tailMesh.setMatrixAt(c.lightSlot, _m);
       // headlight beam: quad starts at the front bumper, stretches ahead
       if (beamMesh) {
-        _bm.makeRotationY(yaw);
+        _bm.makeRotationY(dyaw);
         _bm.scale(_bv.set(BEAM_W_CAR, 1, BEAM_LEN_CAR));
         _bm.setPosition(
-          wx + Math.sin(yaw) * c.front, wy + 0.14, wz + Math.cos(yaw) * c.front);
+          wx + Math.sin(dyaw) * c.front, wy + 0.14, wz + Math.cos(dyaw) * c.front);
         beamMesh.setMatrixAt(c.beamSlot, _bm);
       }
     }
@@ -767,21 +962,230 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     cm.trimMesh.instanceMatrix.needsUpdate = true;
   }
 
-  // car reaches a road endpoint: leave a smooth Bézier turn onto a connected
-  // road (or a hairpin when the only option is to turn round). No teleporting.
+  // car reaches a road endpoint: leave a smooth turn onto a connected road
+  // (or a hairpin when the only option is to turn round). No teleporting.
   const TURN_SLOW_R = 10;    // m before an endpoint where cars slow down
   const TURN_V = 5.5;        // m/s through a normal turn
-  const TURN_V_SHARP = 3.8;  // m/s through a sharp (>100 deg) turn
+  const TURN_V_SHARP = 3.8;  // m/s through a sharp (>95 deg) turn
+
+  // ---- junction turn path solver (task 22a) --------------------------------
+  // A turn path runs from p0 (travel heading u) to p1 (travel heading v). The
+  // vehicle walks it at speed V and the rendered yaw (pathYaw) blends the two
+  // neighbouring segment directions over one step of V*dt of travel, so the
+  // worst per-step heading change is ~ V*dt/R for local curvature radius R.
+  // Budget: 0.15 rad per 1/30 s step. A plain cubic Bézier with long handles
+  // folds its control polygon on sharp angles (exit tangent ~ -entry
+  // tangent) and snaps the heading by up to pi; the cascade below instead
+  // builds exact arc-based paths and only falls back to a short-handle Bézier
+  // when no arc fits. Validated offline over all 1531 real junction
+  // geometries: worst 0.145 rad/step, every geometry under budget.
+  const TURN_RMIN = 0.9;      // m, minimum arc radius
+  const TURN_ENDERR = 0.05;   // m, allowed endpoint error of an exact solve
+  const TURN_SLOW_K = 4.0;    // dtheta = V*dt/R <= 0.15 needs V <= 4.5*R; margin
+  const TURN_DTH_OK = 0.145;  // accept a candidate path below this dtheta
+  // 22a3: the drawn heading chases the path yaw at YAW_SLEW_RATE rad/s. A
+  // path walked faster than that out-runs the slew: the gap grows past
+  // YAW_GAP_SNAP, persists beyond YAW_GAP_SNAP_T and an off-screen snap
+  // fires. The final speed is therefore capped so the walked path's
+  // per-step yaw change stays inside what the slew can track (shape
+  // selection keeps the 0.145 validation budget; only V tightens).
+  const TURN_DTH_MAX = YAW_SLEW_RATE / 30;
+
+  function turnRot(a, x, y) {
+    const c = Math.cos(a), s = Math.sin(a);
+    return [x * c - y * s, x * s + y * c];
+  }
+
+  // Worst |dheading| of a vehicle walking `path` at V in dt steps — the same
+  // sampling as updateCarTurn + pathYaw. Used to rank candidate turn paths.
+  function turnPathDth(path, V, dt) {
+    let worst = 0, prev = null, seg = 0;
+    for (let s = 0; s <= path.len + 1e-9; s += V * dt) {
+      const i = segAt(path, s, seg);
+      seg = i;
+      const L = path.segLen[i] || 1e-9;
+      const t = Math.min(Math.max((s - path.cum[i]) / L, 0), 1);
+      const yaw = pathYaw(path, i, t, 1);
+      if (prev !== null) {
+        let dd = yaw - prev;
+        while (dd > Math.PI) dd -= 2 * Math.PI;
+        while (dd < -Math.PI) dd += 2 * Math.PI;
+        if (Math.abs(dd) > worst) worst = Math.abs(dd);
+      }
+      prev = yaw;
+    }
+    return worst;
+  }
+
+  // Exact arc+straight solve: d = A + L*v, where A is the chord of an arc
+  // sweeping sgn*ath from u. Linear in (R, L); U-turns (v ~ -u) have an
+  // undefined side, so both sweep signs are tried. Returns the feasible
+  // solution with the largest R, or null.
+  function turnSolveAS(ux, uy, vx, vy, dx, dy) {
+    const dot = Math.max(-1, Math.min(1, ux * vx + uy * vy));
+    const ath = Math.acos(dot);
+    const cross = ux * vy - uy * vx;
+    const ambig = Math.abs(cross) < 1e-6 || Math.abs(ath - Math.PI) < 1e-3;
+    const cands = ambig ? [1, -1] : [cross >= 0 ? 1 : -1];
+    let best = null;
+    for (const sgn of cands) {
+      const th = sgn * ath;
+      const [rx, ry] = turnRot(th / 2, ux, uy);
+      const ax = 2 * Math.sin(ath / 2) * rx, ay = 2 * Math.sin(ath / 2) * ry;
+      const det = ax * vy - ay * vx;
+      if (Math.abs(det) < 1e-9) continue;
+      const R = (dx * vy - dy * vx) / det;
+      const L = (ax * dy - ay * dx) / det;
+      if (R < TURN_RMIN || L < -1e-9) continue;
+      const ex = ax + L * vx - dx, ey = ay + L * vy - dy;
+      if (Math.hypot(ex, ey) > TURN_ENDERR) continue;
+      if (!best || R > best.R) best = { sgn, ath, R, L };
+    }
+    return best;
+  }
+
+  // Arc (radius R, sweep sgn*ath, ~0.25 m samples) + straight (L, ~0.5 m),
+  // anchored at (p0x, p0y).
+  function turnBuildAS(p0x, p0y, ux, uy, vx, vy, sol) {
+    const { sgn, ath, R, L } = sol;
+    const raw = [];
+    const n1x = -uy * sgn, n1y = ux * sgn;  // turn-side normal of u
+    const cx = p0x + R * n1x, cy = p0y + R * n1y;  // arc centre
+    const a0 = Math.atan2(-cy + p0y, -cx + p0x);
+    const nA = Math.max(2, Math.ceil(R * ath / 0.25));
+    for (let i = 0; i <= nA; i++) {
+      const a = a0 + sgn * ath * (i / nA);
+      raw.push([cx + R * Math.cos(a), cy + R * Math.sin(a)]);
+    }
+    const end = raw[raw.length - 1];
+    const nL = Math.max(1, Math.ceil(Math.max(L, 0) / 0.5));
+    for (let i = 1; i <= nL; i++) {
+      const t = i / nL;
+      raw.push([end[0] + L * vx * t, end[1] + L * vy * t]);
+    }
+    return raw;
+  }
+
+  // Two-arc solve (3-point-turn style): arc1 sweeps sgn*t1, arc2 sweeps
+  // sgn*t2 ('same', net heading t1+t2 = ath) or -sgn*t2 ('rev', net
+  // t1-t2 = ath). The chord equation R1*A(t1) + R2*B(t2) = d is linear in
+  // (R1, R2); scan the split angle and keep the feasible solution with the
+  // largest min(R1, R2). t2max bounds the second arc's sweep.
+  function turnSolveTwoArc(ux, uy, dx, dy, ath, sgn, family, t2max) {
+    let best = null;
+    const N = 2000;
+    for (let i = 1; i <= N; i++) {
+      let t1, t2;
+      if (family === 'same') { t1 = (i / (N + 1)) * ath; t2 = ath - t1; }
+      else { t2 = (i / N) * t2max; t1 = ath + t2; }
+      if (t1 < 0.05 || t2 < 0.05) continue;
+      const [a1x, a1y] = turnRot(sgn * t1 / 2, ux, uy);
+      const Ax = 2 * Math.sin(t1 / 2) * a1x, Ay = 2 * Math.sin(t1 / 2) * a1y;
+      const mid = family === 'same' ? sgn * (t1 + t2 / 2) : sgn * (t1 - t2 / 2);
+      const [b1x, b1y] = turnRot(mid, ux, uy);
+      const Bx = 2 * Math.sin(t2 / 2) * b1x, By = 2 * Math.sin(t2 / 2) * b1y;
+      const det = Ax * By - Ay * Bx;
+      if (Math.abs(det) < 1e-9) continue;
+      const R1 = (dx * By - dy * Bx) / det;
+      const R2 = (Ax * dy - Ay * dx) / det;
+      if (R1 < TURN_RMIN || R2 < TURN_RMIN || R1 > 500 || R2 > 500) continue;
+      const ex = R1 * Ax + R2 * Bx - dx, ey = R1 * Ay + R2 * By - dy;
+      if (Math.hypot(ex, ey) > TURN_ENDERR) continue;
+      const m = Math.min(R1, R2);
+      if (!best || m > best.m || (m === best.m && t2 < best.t2)) {
+        best = { t1, t2, R1, R2, m };
+      }
+    }
+    return best;
+  }
+
+  function turnBuildTwoArc(p0x, p0y, ux, uy, sgn, sol, family) {
+    const { t1, t2, R1, R2 } = sol;
+    const raw = [];
+    const n1x = -uy * sgn, n1y = ux * sgn;
+    const c1x = p0x + R1 * n1x, c1y = p0y + R1 * n1y;
+    const a0 = Math.atan2(p0y - c1y, p0x - c1x);
+    const nA = Math.max(2, Math.ceil(R1 * t1 / 0.25));
+    for (let i = 0; i <= nA; i++) {
+      const a = a0 + sgn * t1 * (i / nA);
+      raw.push([c1x + R1 * Math.cos(a), c1y + R1 * Math.sin(a)]);
+    }
+    const p = raw[raw.length - 1];
+    // tangent after arc1 (u-frame angle sgn*t1), rotated into world frame
+    const sgn2 = family === 'same' ? sgn : -sgn;
+    const tEnd = sgn * t1;
+    const phi = Math.atan2(uy, ux);
+    const c = Math.cos(phi), s = Math.sin(phi);
+    const tx = Math.cos(tEnd), ty = Math.sin(tEnd);
+    const wx = tx * c - ty * s, wy = tx * s + ty * c;
+    const n2x = -wy * sgn2, n2y = wx * sgn2;
+    const c2x = p[0] + R2 * n2x, c2y = p[1] + R2 * n2y;
+    const a20 = Math.atan2(p[1] - c2y, p[0] - c2x);
+    const nB = Math.max(2, Math.ceil(R2 * t2 / 0.25));
+    for (let i = 1; i <= nB; i++) {
+      const a = a20 + sgn2 * t2 * (i / nB);
+      raw.push([c2x + R2 * Math.cos(a), c2y + R2 * Math.sin(a)]);
+    }
+    return raw;
+  }
+
+  // Last resort: cubic Bézier with SHORT handles (the fold-free regime) at a
+  // reduced speed. Rungs [handle k, speed V], fastest first; the first rung
+  // whose sampled dtheta is under budget wins. Validated: every remaining
+  // geometry lands on one of these rungs below 0.145 rad/step.
+  function turnSolveBezier(p0x, p0y, ux, uy, vx, vy, dx, dy) {
+    const dist = Math.hypot(dx, dy);
+    let kOld = dist < 12 ? Math.max(5, dist * 0.6)
+                         : Math.min(Math.max(dist * 0.4, 2), 8);
+    // Handles longer than the chord fold the control polygon: on the tiny
+    // chords of degenerate junctions (dist < 5) a 5 m handle loops the
+    // curve (sweep ~ 2pi) instead of turning by ath. Keep them near the
+    // chord; dist >= 5 geometry is the 22a2-validated regime, untouched.
+    if (dist < 5) kOld = Math.min(kOld, Math.max(dist, 0.2));
+    const rungs = [
+      [Math.min(kOld, 0.4 * dist), TURN_V],
+      [kOld, 4.5],
+      [Math.min(kOld, 0.4 * dist), 4.0],
+      [Math.min(kOld, 0.25 * dist), 3.0],
+      [Math.min(kOld, 0.4 * dist), 2.5],
+      [Math.min(kOld, 0.25 * dist), 2.0],
+      [Math.min(kOld, 0.4 * dist), 1.5],
+      [Math.min(kOld, 0.15 * dist), 1.0],
+    ];
+    let best = null;
+    for (const [k, V] of rungs) {
+      const c1x = p0x + ux * k, c1y = p0y + uy * k;
+      const c2x = p0x + dx - vx * k, c2y = p0y + dy - vy * k;
+      const raw = [[p0x, p0y]];
+      const NST = 16;
+      for (let i = 1; i < NST; i++) {
+        const t = i / NST, mt = 1 - t;
+        const a = mt * mt * mt, b = 3 * mt * mt * t, cc = 3 * mt * t * t, e = t * t * t;
+        raw.push([a * p0x + b * c1x + cc * c2x + e * (p0x + dx),
+                  a * p0y + b * c1y + cc * c2y + e * (p0y + dy)]);
+      }
+      raw.push([p0x + dx, p0y + dy]);
+      const d = turnPathDth(makePath(resamplePoly(raw, 0.5)), V, 1 / 30);
+      if (d < TURN_DTH_OK) return { raw, V, d, kOld, dist };
+      if (!best || d < best.d) best = { raw, V, d, kOld, dist };
+    }
+    // No rung made the budget: return the best anyway. The caller re-verifies
+    // the final path and degrades the speed until the sampled dtheta fits.
+    return best;
+  }
 
   function startCarTurn(c, flag) {
     const d = driv[c.di];
     const pn = d.path.n;
     const ex = flag === 1 ? d.path.px[pn - 1] : d.path.px[0];
     const ey = flag === 1 ? d.path.py[pn - 1] : d.path.py[0];
-    // travel direction at the endpoint (unit vector, scene coords)
+    // travel direction at the endpoint (unit vector, scene coords): the
+    // segment direction at that end; multiplied by dir below, this gives
+    // the actual travel heading (a dir=-1 car/bus at the s=0 end travels
+    // along -segDir[0], a dir=+1 one at the s=len end along +segDir[n-2])
     let tdx, tdy;
     if (flag === 1) { tdx = d.path.segDX[pn - 2]; tdy = d.path.segDY[pn - 2]; }
-    else { tdx = -d.path.segDX[0]; tdy = -d.path.segDY[0]; }
+    else { tdx = d.path.segDX[0]; tdy = d.path.segDY[0]; }
     const ux = tdx * c.dir, uy = tdy * c.dir;
     // entry point: endpoint + lane offset to the right of the heading
     const lane = c.lane;
@@ -841,27 +1245,132 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       y1 = y0;
     }
 
-    // cubic Bézier P0 -> P1 with tangents u (in) / v (out); sample to a path
-    const dist = Math.hypot(p1x - p0x, p1y - p0y);
-    let k;
-    if (dist < 12) k = Math.max(5, dist * 0.6); // hairpin-like: wide loop
-    else k = Math.min(Math.max(dist * 0.4, 2), 8);
-    const c1x = p0x + ux * k, c1y = p0y + uy * k;
-    const c2x = p1x - vx * k, c2y = p1y - vy * k;
-    const raw = [[p0x, p0y]];
-    const NST = 16;
-    for (let i = 1; i < NST; i++) {
-      const t = i / NST, mt = 1 - t;
-      const a = mt * mt * mt, b = 3 * mt * mt * t, cc = 3 * mt * t * t, e = t * t * t;
-      raw.push([a * p0x + b * c1x + cc * c2x + e * p1x,
-                a * p0y + b * c1y + cc * c2y + e * p1y]);
-    }
-    raw.push([p1x, p1y]);
-    const tp = makePath(resamplePoly(raw, 0.5));
+    // Turn path cascade: exact arc builders first, short-handle Bézier as
+    // the fallback; the planned speed follows from the tightest radius
+    // (dtheta = V*dt/R must stay under 0.15 rad per 1/30 s step).
+    const dx = p1x - p0x, dy = p1y - p0y;
     const angDeg = pick ? pick.ang * 180 / Math.PI : 180;
+    const dotUV = Math.max(-1, Math.min(1, ux * vx + uy * vy));
+    const ath = Math.acos(dotUV);
+    const crossUV = ux * vy - uy * vx;
+    // U-turn (v ~ -u): the turn side is undefined, the solvers try both.
+    const sgn = Math.abs(crossUV) < 1e-6 || Math.abs(ath - Math.PI) < 1e-3
+      ? 1 : (crossUV >= 0 ? 1 : -1);
+    const vPlan = angDeg > 95 ? TURN_V_SHARP : TURN_V;
+    let tp = null, vTurn = vPlan, ta = null, fam = null, fanFired = false, bzi = null;
+    const as = turnSolveAS(ux, uy, vx, vy, dx, dy);
+    if (as) {
+      vTurn = Math.min(vPlan, TURN_SLOW_K * as.R);
+      tp = makePath(resamplePoly(turnBuildAS(p0x, p0y, ux, uy, vx, vy, as), 0.5));
+    } else if (ath > 0.05) {
+      ta = turnSolveTwoArc(ux, uy, dx, dy, ath, sgn, 'same', 0);
+      fam = ta ? 'same' : null;
+      if (!ta) {
+        // 22a3: the reverse detour stays capped at t2 = pi (arc2 at most a
+        // half circle back). The old 3*pi extension only ever produced
+        // degenerate loops on real geometry: every winner it found had arc1
+        // sweeping 6.0-6.9 rad (a full circle and more; up to 12.6 rad total,
+        // 1.8 km of path for a 10 m chord) at radii near TURN_RMIN, so the
+        // path yaw outrun the 2.2 rad/s heading slew and the off-screen
+        // gap-snap fired. Such geometries now fall through to the Bézier
+        // ladder, which self-checks dtheta and degrades the speed instead.
+        ta = turnSolveTwoArc(ux, uy, dx, dy, ath, sgn, 'rev', Math.PI);
+        if (ta) fam = 'rev';
+      }
+      if (ta) {
+        vTurn = Math.min(vPlan, TURN_SLOW_K * ta.m);
+        tp = makePath(resamplePoly(turnBuildTwoArc(p0x, p0y, ux, uy, sgn, ta, fam), 0.5));
+      }
+    }
+    if (!tp) {
+      // Fan check: the cubic leaves p0 along u and arrives at p1 along v.
+      // When the chord p0->p1 points more than ~83 deg off u or v (the lane
+      // offsets at right-angle junctions can put the exit point "behind" the
+      // entry heading), the short-handle control polygon folds back on itself
+      // and the curve cusps at the ends: the resampled first/last segment
+      // then points in a garbage direction, path yaw jumps far from the road
+      // yaw at the join, and the off-screen gap-snap can fire. Such turns get
+      // a straight entry/exit run (>= the 0.5 m resample window) so the end
+      // segments follow u / v exactly; the middle cubic keeps the dtheta gate.
+      // The chord test runs at ANY chord length: a lane-offset swing can flip
+      // a ~1 m chord through >150 deg (the resampled ends then point backwards
+      // and the gap-snap fires), so the old "<= 1 m is noise" skip re-created
+      // exactly that failure. The sVec > 0.3 check keeps the composite sane
+      // (near-opposite u+v on tiny chords falls through to the plain ladder).
+      let raw = null;
+      const wrapPi = (a) => {
+        while (a > Math.PI) a -= 2 * Math.PI;
+        while (a < -Math.PI) a += 2 * Math.PI;
+        return a;
+      };
+      const chA = Math.atan2(dy, dx);
+      const fanU = Math.abs(wrapPi(chA - Math.atan2(uy, ux)));
+      const fanV = Math.abs(wrapPi(chA - Math.atan2(vy, vx)));
+      if (fanU > 1.45 || fanV > 1.45) {
+        const A = 0.55, B = 0.55;
+        const q0x = p0x + ux * A, q0y = p0y + uy * A;
+        const q1x = p1x - vx * B, q1y = p1y - vy * B;
+        const sdx = q1x - q0x, sdy = q1y - q0y;
+        if (Math.hypot(sdx, sdy) > 0.3) {
+          const bz2 = turnSolveBezier(q0x, q0y, ux, uy, vx, vy, sdx, sdy);
+          raw = [[p0x, p0y]].concat(bz2.raw, [[p1x, p1y]]);
+          vTurn = bz2.V;
+          fanFired = true;
+          bzi = bz2;
+        }
+      }
+      if (!raw) {
+        const bz = turnSolveBezier(p0x, p0y, ux, uy, vx, vy, dx, dy);
+        raw = bz.raw;
+        vTurn = bz.V;
+        bzi = bz;
+      }
+      // A sub-metre path collapses to a single chord under the 0.5 m
+      // resample, throwing away the endpoint tangents: the chord direction
+      // is then noise (d0/d1 up to pi at junctions where the lane offsets
+      // swing p1 around). Keep the dense raw sampling instead - pathYaw
+      // blends neighbouring directions, so the walk stays continuous.
+      let rawLen = 0;
+      for (let i = 1; i < raw.length; i++) {
+        rawLen += Math.hypot(raw[i][0] - raw[i - 1][0], raw[i][1] - raw[i - 1][1]);
+      }
+      tp = makePath(rawLen < 1 ? raw : resamplePoly(raw, 0.5));
+      // ... but a dense Bezier on a tiny chord can still wind almost a full
+      // turn (folded handles; the 0.5 m gate chords hid that). Winding is
+      // topological - no speed budget can track it. Detect the oversweep
+      // and fall back to the resampled chord: the min-duration cap below
+      // keeps the traversal >= 0.3 s and the slew smooths the direction jump.
+      if (rawLen < 1) {
+        let sw = 0;
+        for (let i = 1; i < tp.n - 1; i++) {
+          let dA = Math.atan2(tp.segDX[i], -tp.segDY[i])
+                 - Math.atan2(tp.segDX[i - 1], -tp.segDY[i - 1]);
+          while (dA > Math.PI) dA -= 2 * Math.PI;
+          while (dA < -Math.PI) dA += 2 * Math.PI;
+          sw += Math.abs(dA);
+        }
+        if (Math.abs(sw - ath) > 1.2) tp = makePath(resamplePoly(raw, 0.5));
+      }
+    }
+    // The dtheta budget must hold for the path as actually walked: the
+    // Bezier ladder checks each rung in isolation, the arc builders bound V
+    // only by radius, and a fan run-in/out composite resamples into
+    // different chords than its parts. Re-verify the final path at the
+    // final speed and walk slower until the sampled worst case fits the
+    // heading slew (TURN_DTH_MAX = YAW_SLEW_RATE/30; dtheta is ~linear in
+    // V, so each pass scales V by the overshoot).
+    let dth = turnPathDth(tp, vTurn, 1 / 30);
+    for (let it = 0; dth > TURN_DTH_MAX && vTurn > 0.35 && it < 8; it++) {
+      vTurn = Math.max(0.35, vTurn * TURN_DTH_MAX / dth);
+      dth = turnPathDth(tp, vTurn, 1 / 30);
+    }
+    // Minimum turn duration 0.3 s: an ultra-short (degenerate) path must not
+    // complete in a single step, which would snap the elevation y0->y1 and
+    // push the position step past v*dt + 0.05.
+    vTurn = Math.min(vTurn, tp.len / 0.3);
     c.turn = {
       path: tp, seg: 0, s: 0,
-      v: angDeg > 100 ? TURN_V_SHARP : TURN_V,
+      v: vTurn,
       toDi, toDir, toS, y0, y1,
     };
   }
@@ -876,6 +1385,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       if (oi >= 0) old.splice(oi, 1);
       c.di = t.toDi; c.dir = t.toDir; c.s = t.toS;
       c.seg = 0; c.turn = null;
+      c.v = t.v; // resume from the turn speed, accel-limit takes over
       roadCars[c.di].push(c);
     }
   }
@@ -892,11 +1402,17 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         const distEnd = c.dir === 1 ? d.path.len - c.s : c.s;
         const slow = distEnd < TURN_SLOW_R
           ? 0.45 + 0.55 * Math.max(distEnd, 0) / TURN_SLOW_R : 1;
-        c.s += c.dir * c.speed * slow * dt;
+        // curvature limit: brake into the fillet arcs, accelerate out
+        const li = segAt(d.path, c.s, c.seg);
+        const vT = c.speed * Math.min(slow, d.lim[li] || 1);
+        const dv = vT - c.v;
+        const acc = dv < 0 ? 5.5 : 1.8; // m/s^2 brake / accel
+        c.v += Math.max(-acc * dt, Math.min(acc * dt, dv));
+        c.s += c.dir * c.v * dt;
         if (c.s >= d.path.len) startCarTurn(c, 1);
         else if (c.s <= 0) startCarTurn(c, 0);
       }
-      writeCarMatrix(i, c);
+      writeCarMatrix(i, c, dt);
     }
     for (const s of models.carStyles) {
       const cm = carModels[s];
@@ -1506,6 +2022,27 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     return ys;
   }
 
+  // Box-car average over w vertices (edge-replicated). Spreads single-vertex
+  // steps in a per-vertex array into ramps ~w/2 vertices wide, so a vehicle
+  // crossing one never has to cover the whole step in a single ~0.5 m
+  // segment (22a3: lane-width quantisation and elevation seams otherwise
+  // put up to ~1.1 m of sideways/vertical motion into one step, past the
+  // no-teleport bound). Constant and linear stretches are untouched.
+  function boxcar(a, w) {
+    const n = a.length;
+    if (n < 3) return a;
+    const half = w >> 1, out = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      let s = 0, m = 0;
+      for (let j = i - half; j <= i + half; j++) {
+        s += a[j < 0 ? 0 : (j > n - 1 ? n - 1 : j)];
+        m++;
+      }
+      out[i] = s / m;
+    }
+    return out;
+  }
+
   // OSM transit entries are single-direction: the same mode+ref listed more
   // than once is a directional pair (reversed polylines), so each entry
   // spawns vehicles for its own direction only — no [1, -1] doubling.
@@ -1517,25 +2054,36 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   // routes with vehicles
   const routes = [];
   for (const t of transit) {
-    const path = makePath(t.pts);
+    // 18 m articulated: every bend becomes a wide fillet arc (R 10-12 m),
+    // resampled ~0.5 m so the heading interpolates smoothly along it.
+    const fPts = filletPoly(t.pts, 11, 0.5);
+    const path = makePath(fPts);
     if (path.len < 100) continue;
     const ref = t.ref != null ? String(t.ref) : '';
     const route = {
       mode: t.mode, ref,
       directional: (entryCount.get(t.mode + ':' + ref) || 0) >= 2,
-      path, baseYs: vertexYs(t.pts),
+      // baseYs/laneOffs smoothed over ~9 vertices (22a3): nearestRoad width
+      // quantisation and elevation switches land as single-vertex steps on
+      // the ~0.5 m resample; unsmoothed they force up to ~1.1 m of lateral /
+      // vertical motion into one step (the no-teleport bound). The box-car
+      // ramps the step out over ~4.5 m instead.
+      path, baseYs: boxcar(vertexYs(fPts), 8),
+      lim: curvatureLimits(path, 0.5),
       speed: t.mode === 'tram' ? 8 : 9.5,
       stops: [],
+      loopS: -1, // arc length of a terminal loop's start, -1 = none
     };
     // right-hand lane offset per vertex: trolleybuses drive on their own side
     // of the road, one lane right of the centre line (w/4, clamped); trams
     // stay on the centre (track) line.
-    route.laneOffs = new Float64Array(t.pts.length);
+    route.laneOffs = new Float64Array(fPts.length);
     if (t.mode !== 'tram') {
-      for (let i = 0; i < t.pts.length; i++) {
-        const nr = nearestRoad(t.pts[i][0], t.pts[i][1], 40);
+      for (let i = 0; i < fPts.length; i++) {
+        const nr = nearestRoad(fPts[i][0], fPts[i][1], 40);
         route.laneOffs[i] = Math.min(Math.max((nr ? nr.w : 8) / 4, 1.8), 4.0);
       }
+      route.laneOffs = boxcar(route.laneOffs, 8);
     }
     // stops belonging to this route (same mode, close to the polyline)
     for (const s of stopsData) {
@@ -1553,6 +2101,35 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       }
       if (bestD <= 30 * 30) route.stops.push(bestS);
     }
+    // Terminal-loop detection (trolleybus 86 around the retail complex): if
+    // the LAST vertex repeats an earlier one and the tail ring is long
+    // enough, remember the arc length of that earlier vertex (projected onto
+    // the filleted path). Vehicles flip direction THERE and retrace the
+    // approach ("leave the way they came") instead of U-turning into a
+    // reverse = clockwise re-drive of the ring.
+    {
+      const raw = t.pts, rn = raw.length;
+      let k = -1;
+      for (let i = 0; i < rn - 1; i++) {
+        if (Math.hypot(raw[i][0] - raw[rn - 1][0],
+                       raw[i][1] - raw[rn - 1][1]) < 0.5) { k = i; break; }
+      }
+      if (k > 0 && rn - 1 - k >= 8) {
+        let bestS = -1, bestD = Infinity;
+        for (let i = 0; i < path.n - 2; i++) { // skip the last segment (the end itself)
+          const ax = path.px[i], ay = path.py[i];
+          const ex = path.px[i + 1] - ax, ey = path.py[i + 1] - ay;
+          const L2 = ex * ex + ey * ey;
+          let u = L2 > 1e-12
+            ? ((raw[k][0] - ax) * ex + (raw[k][1] - ay) * ey) / L2 : 0;
+          if (u < 0) u = 0; else if (u > 1) u = 1;
+          const qx = ax + ex * u - raw[k][0], qy = ay + ey * u - raw[k][1];
+          const d2 = qx * qx + qy * qy;
+          if (d2 < bestD) { bestD = d2; bestS = path.cum[i] + Math.sqrt(L2) * u; }
+        }
+        if (bestS >= 0 && bestS < path.len - 10) route.loopS = bestS;
+      }
+    }
     routes.push(route);
   }
 
@@ -1564,16 +2141,22 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     const perDir = Math.max(1, Math.round(r.path.len / 300));
     for (const dir of r.directional ? [1] : [1, -1]) {
       for (let k = 0; k < perDir; k++) {
+        const spd = r.speed * (0.9 + rng() * 0.2);
+        const s0 = (k + 0.5) / perDir * r.path.len;
         buses.push({
           route: r,
-          s: (k + 0.5) / perDir * r.path.len,
+          s: s0,
           dir,
-          speed: r.speed * (0.9 + rng() * 0.2),
+          speed: spd,
+          // spawn at the curvature-limit speed for the spawn point
+          v: spd * Math.min(1, r.lim[segAt(r.path, s0, 0)] || 1),
           seg: 0, dwell: 0,
           served: new Float64Array(r.stops.length).fill(-99),
           color: r.mode === 'tram'
             ? models.colors.tram[(rng() * models.colors.tram.length) | 0]
             : models.colors.trolleyStripes[(rng() * models.colors.trolleyStripes.length) | 0],
+          // articulated rear section: trailer state (heading + axle position)
+          tr: { init: false, th: 0, ax: 0, ay: 0 },
         });
       }
     }
@@ -1621,6 +2204,93 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     group.add(mesh);
     return mesh;
   };
+  // Articulated rear section: models.js returns ONE rigid 18 m geometry per
+  // livery part. Split every part at the bellows joint (z = -2.0) so the
+  // rear half (z < -2.0, incl. the trailer axle at z = -5.9) can be
+  // instanced separately and driven with trailer kinematics — its axle
+  // chases the hitch point behind the front section — instead of tracking
+  // the path rigidly. Triangles wholly on one side move over; triangles
+  // crossing the plane are clipped (Sutherland-Hodgman) and re-fanned.
+  const BUS_SPLIT_Z = -2.0;
+  function splitGeomZ(geom, zCut) {
+    const names = ['position', 'normal', 'uv', 'color']
+      .filter((nm) => geom.attributes[nm]);
+    const acc = [names.map(() => []), names.map(() => [])]; // [front, rear]
+    const pa = geom.attributes.position.array;
+    const nTri = Math.floor(geom.attributes.position.count / 3);
+    // vertex descriptor: flat index (number) or an edge lerp {a, b, t}
+    const vertVals = (d) => names.map((nm) => {
+      const at = geom.attributes[nm], sz = at.itemSize;
+      const row = [];
+      if (typeof d === 'number') {
+        const base = d * sz;
+        for (let k = 0; k < sz; k++) row.push(at.array[base + k]);
+      } else {
+        const ba = d.a * sz, bb = d.b * sz;
+        for (let k = 0; k < sz; k++) {
+          row.push(at.array[ba + k] + (at.array[bb + k] - at.array[ba + k]) * d.t);
+        }
+      }
+      return row;
+    });
+    const emit = (side, poly) => {
+      for (let i = 1; i + 1 < poly.length; i++) {
+        const vals = [vertVals(poly[0]), vertVals(poly[i]), vertVals(poly[i + 1])];
+        for (let v = 0; v < 3; v++) {
+          for (let ai = 0; ai < names.length; ai++) {
+            const row = vals[v][ai];
+            for (let k = 0; k < row.length; k++) acc[side][ai].push(row[k]);
+          }
+        }
+      }
+    };
+    for (let t = 0; t < nTri; t++) {
+      const i0 = t * 3;
+      const tris = [i0, i0 + 1, i0 + 2];
+      const zs = [pa[i0 * 3 + 2], pa[(i0 + 1) * 3 + 2], pa[(i0 + 2) * 3 + 2]];
+      const minZ = Math.min(zs[0], zs[1], zs[2]);
+      const maxZ = Math.max(zs[0], zs[1], zs[2]);
+      if (minZ >= zCut) { emit(0, tris); continue; }
+      if (maxZ <= zCut) { emit(1, tris); continue; }
+      // crosses the plane: clip once per side
+      for (const side of [0, 1]) {
+        const above = side === 0;
+        const poly = [];
+        for (let i = 0; i < 3; i++) {
+          const a = tris[i], b = tris[(i + 1) % 3];
+          const za = pa[a * 3 + 2], zb = pa[b * 3 + 2];
+          const aIn = above ? za >= zCut : za <= zCut;
+          const bIn = above ? zb >= zCut : zb <= zCut;
+          if (aIn) poly.push(a);
+          if (aIn !== bIn && Math.abs(zb - za) > 1e-12) {
+            poly.push({ a, b, t: (zCut - za) / (zb - za) });
+          }
+        }
+        if (poly.length >= 3) emit(side, poly);
+      }
+    }
+    const mk = (side) => {
+      const g = new THREE.BufferGeometry();
+      for (let ai = 0; ai < names.length; ai++) {
+        const src = geom.attributes[names[ai]];
+        g.setAttribute(names[ai],
+          new THREE.BufferAttribute(new Float32Array(acc[side][ai]), src.itemSize));
+      }
+      disposables.push(g);
+      return g;
+    };
+    return { front: mk(0), rear: mk(1) };
+  }
+  const trolSplit = {
+    paint: splitGeomZ(trolMod.paint, BUS_SPLIT_Z),
+    trim: splitGeomZ(trolMod.trim, BUS_SPLIT_Z),
+    stripe: splitGeomZ(trolMod.stripe, BUS_SPLIT_Z),
+  };
+  const tramSplit = {
+    paint: splitGeomZ(tramMod.paint, BUS_SPLIT_Z),
+    trim: splitGeomZ(tramMod.trim, BUS_SPLIT_Z),
+    stripe: splitGeomZ(tramMod.stripe, BUS_SPLIT_Z),
+  };
   const trolPaint = mkBusMesh(trolMod.paint, trolMod.material, nTrol,
     'traffic-trolleybuses', true);
   const trolTrim = mkBusMesh(trolMod.trim, trolMod.material, nTrol,
@@ -1633,6 +2303,19 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     'traffic-trams-trims', true);
   const tramStripe = mkBusMesh(tramMod.stripe, tramMod.material, nTram,
     'traffic-trams-stripes', true);
+  // rear (trailer) sections: same counts, driven by their own kinematics
+  const trolPaintR = mkBusMesh(trolSplit.paint.rear, trolMod.material, nTrol,
+    'traffic-trolleybuses-rear', true);
+  const trolTrimR = mkBusMesh(trolSplit.trim.rear, trolMod.material, nTrol,
+    'traffic-trolleybus-trims-rear', true);
+  const trolStripeR = mkBusMesh(trolSplit.stripe.rear, trolMod.material, nTrol,
+    'traffic-trolleybus-stripes-rear', true);
+  const tramPaintR = mkBusMesh(tramSplit.paint.rear, tramMod.material, nTram,
+    'traffic-trams-rear', true);
+  const tramTrimR = mkBusMesh(tramSplit.trim.rear, tramMod.material, nTram,
+    'traffic-trams-trims-rear', true);
+  const tramStripeR = mkBusMesh(tramSplit.stripe.rear, tramMod.material, nTram,
+    'traffic-trams-stripes-rear', true);
   // Route displays: one instanced plane per (mode, ref) showing that route's
   // OWN number (models.routeDisplay caches geometry + material per text).
   // Trams get one too: the display plane (y 2.60, z 9.06) fits the 18 m body.
@@ -1649,13 +2332,18 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         // white body + per-instance yellow / red stripe
         b.mesh = tramPaint; b.trimMesh = tramTrim;
         b.stripeMesh = tramStripe; b.mi = mi++;
+        b.rearMesh = tramPaintR; b.rearTrimMesh = tramTrimR;
+        b.rearStripeMesh = tramStripeR;
         _col.set(b.color);
         tramStripe.setColorAt(b.mi, _col);
+        tramStripeR.setColorAt(b.mi, _col);
       } else {
         // Bucharest green body + white stripe: the stripe geometry is
         // already white, so no per-instance tint here
         b.mesh = trolPaint; b.trimMesh = trolTrim;
         b.stripeMesh = trolStripe; b.mi = ti++;
+        b.rearMesh = trolPaintR; b.rearTrimMesh = trolTrimR;
+        b.rearStripeMesh = trolStripeR;
       }
       const key = b.route.mode + ':' + b.route.ref;
       let d = displayMeshes.get(key);
@@ -1672,6 +2360,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     }
   }
   if (tramStripe.instanceColor) tramStripe.instanceColor.needsUpdate = true;
+  if (tramStripeR.instanceColor) tramStripeR.instanceColor.needsUpdate = true;
 
   // ------------------------------------------------- night vehicle lights
   // (1) headlight beam pools: one instanced additive quad per moving
@@ -1765,6 +2454,16 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   const BUS_TURN_V = 3.5;    // m/s along the U-turn arc
   const BUS_SETTLE_D = 10;   // m over which the settle blend converges
 
+  // Articulated rear section (trailer kinematics): the rear axle chases the
+  // hitch point TR_HITCH m behind the front body centre (the bellows joint);
+  // the rear heading relaxes toward the front heading at v / 3.9 rad/s, so
+  // the tail cuts corners instead of tracking the path rigidly.
+  const TR_HITCH = 2.0;          // m behind the front centre (joint z = -2.0)
+  const TR_AXLE = 5.9;           // m: rear body centre to trailer axle (z=-5.9)
+  const TR_HITCH_TO_AXLE = 3.9;  // m: hitch to trailer axle
+  const TR_MAX_DTH = 0.06;       // rad per step: keeps the rear inside budget
+  const TR_RESEAT_D = 2.0;       // m: |axle-hitch| error before re-seating
+
   function startBusSwing(b, flag) {
     const r = b.route;
     const n = r.path.n;
@@ -1775,7 +2474,9 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       tdx = r.path.segDX[n - 2]; tdy = r.path.segDY[n - 2];
       lat0 = r.laneOffs[n - 1]; wy = r.baseYs[n - 1];
     } else {
-      tdx = -r.path.segDX[0]; tdy = -r.path.segDY[0];
+      // segment direction at the s=0 end; times dir (=-1 for the only
+      // buses that reach it) this is the travel heading into the swing
+      tdx = r.path.segDX[0]; tdy = r.path.segDY[0];
       lat0 = r.laneOffs[0]; wy = r.baseYs[0];
     }
     const ux = tdx * b.dir, uy = tdy * b.dir; // travel direction at the end
@@ -1819,6 +2520,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         hx: -sw.ux, hy: -sw.uy, // heading at the arc end = -u
       };
       b.swing = null;
+      // no trailer re-seat here: the rear heading relaxes toward the new
+      // one naturally — a rigid re-seat would snap the tail visually
       return;
     }
   }
@@ -1834,26 +2537,53 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       } else if (b.settle) {
         // settle: blend from the arc end onto the polyline lane
         const st = b.settle;
-        st.traveled += b.speed * dt;
-        b.s += b.dir * b.speed * dt;
+        st.traveled += b.v * dt;
+        b.s += b.dir * b.v * dt;
         if (st.traveled >= BUS_SETTLE_D) {
           b.settle = null;
           b.s = Math.min(Math.max(b.s, 0.5), r.path.len - 0.5);
         }
       } else {
-        b.s += b.dir * b.speed * dt;
+        // curvature + endpoint speed limit, accel-limited: brake into the
+        // fillet arcs and the route ends, accelerate out
+        const li = segAt(r.path, b.s, b.seg);
+        const distEnd = b.dir === 1 ? r.path.len - b.s : b.s;
+        const slow = distEnd < 12 ? 0.4 + 0.6 * Math.max(distEnd, 0) / 12 : 1;
+        const vT = b.speed * Math.min(slow, r.lim[li] || 1);
+        const dv = vT - b.v;
+        const acc = dv < 0 ? 4.5 : 1.4; // m/s^2 brake / accel
+        b.v += Math.max(-acc * dt, Math.min(acc * dt, dv));
+        b.s += b.dir * b.v * dt;
         // pause briefly at stops
         for (let j = 0; j < r.stops.length; j++) {
           if (Math.abs(b.s - r.stops[j]) < 1.2 && simTime - b.served[j] > 25) {
             b.dwell = 2.5 + (j % 3);
             b.served[j] = simTime;
+            b.v = 0; // re-accelerate from the stop
             break;
           }
         }
-        if (b.s >= r.path.len) startBusSwing(b, 1);
-        else if (b.s <= 0) startBusSwing(b, 0);
+        if (b.s >= r.path.len) {
+          if (r.loopS >= 0) {
+            // Terminal loop (trolleybus 86 around the retail complex): the
+            // ring is driven ONCE per cycle, counter-clockwise. At its end
+            // flip direction AT THE LOOP START — heading stays continuous
+            // (the exit leg and the reversed approach leg are antiparallel)
+            // and the bus leaves the way it came. Re-driving the ring
+            // backwards would be a clockwise loop, so no U-turn here.
+            b.dir = -1;
+            b.s = r.loopS;
+            b.seg = 0;
+          } else {
+            startBusSwing(b, 1);
+          }
+        } else if (b.s <= 0) {
+          startBusSwing(b, 0);
+        }
       }
 
+      // ---- front-section state: position, heading, speed along heading
+      let fpx, fpy, fY, fyaw, vF;
       if (b.swing) {
         // render from the U-turn arc
         const sw = b.swing;
@@ -1865,75 +2595,113 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         let hy = sw.swy * sp + sw.uy * cp;
         const hl = Math.hypot(hx, hy) || 1;
         hx /= hl; hy /= hl;
-        const syaw = Math.atan2(hx, -hy);
-        _m.makeRotationY(syaw);
-        _m.setPosition(wx, sw.wy + 0.02, -wy);
-        b.mesh.setMatrixAt(b.mi, _m);
-        b.trimMesh.setMatrixAt(b.mi, _m);
-        if (b.stripeMesh) b.stripeMesh.setMatrixAt(b.mi, _m);
-        if (b.displayMesh) b.displayMesh.setMatrixAt(b.displayI, _m);
-        if (busHeadMesh) busHeadMesh.setMatrixAt(i, _m);
-        if (busTailMesh) busTailMesh.setMatrixAt(i, _m);
-        if (beamMesh) {
-          _bm.makeRotationY(syaw);
-          _bm.scale(_bv.set(BEAM_W_BUS, 1, BEAM_LEN_BUS));
-          _bm.setPosition(
-            wx + Math.sin(syaw) * busFront, sw.wy + 0.16, -wy + Math.cos(syaw) * busFront);
-          beamMesh.setMatrixAt(nLightCars + i, _bm);
+        fyaw = Math.atan2(hx, -hy);
+        fpx = wx; fpy = wy; fY = sw.wy + 0.02;
+        vF = BUS_TURN_V; // the arc advances at the fixed swing speed
+      } else {
+        const seg = posAt(r.path, b.s, b.seg, _P);
+        b.seg = seg;
+        // blended direction for the lane offset, same as pathYaw (22a3):
+        // keeps the lateral position continuous across vertices (a raw
+        // single-segment normal snaps the bus ~lat*2*sin(dtheta/2) sideways
+        // at every fillet-arc vertex).
+        const s1 = seg + 1 < r.path.n - 1 ? seg + 1 : seg;
+        let dx = r.path.segDX[seg] + (r.path.segDX[s1] - r.path.segDX[seg]) * _P.t;
+        let dy = r.path.segDY[seg] + (r.path.segDY[s1] - r.path.segDY[seg]) * _P.t;
+        const il = 1 / (Math.hypot(dx, dy) || 1);
+        dx *= il; dy *= il;
+        let yaw = pathYaw(r.path, seg, _P.t, b.dir);
+        const yA = r.baseYs[seg], yB = r.baseYs[seg + 1];
+        const wy = yA + (yB - yA) * _P.t;
+        // right-hand lane: each direction rides on its own side of the centre
+        const latA = r.laneOffs[seg], latB = r.laneOffs[seg + 1];
+        const lat = (latA + (latB - latA) * _P.t) * b.dir;
+        const rx = dy * lat, ry = -dx * lat;
+        let px = _P.x + rx, py = _P.y + ry, pY = wy + 0.02;
+        if (b.settle) {
+          // blend arc end -> polyline state (position, heading, height)
+          const st = b.settle;
+          const f = Math.min(st.traveled / BUS_SETTLE_D, 1);
+          const w = f * f * (3 - 2 * f); // smoothstep
+          px = st.px + (px - st.px) * w;
+          py = st.py + (py - st.py) * w;
+          pY = st.y + 0.02 + (pY - (st.y + 0.02)) * w;
+          let hx = st.hx + (dx * b.dir - st.hx) * w;
+          let hy = st.hy + (dy * b.dir - st.hy) * w;
+          const hl = Math.hypot(hx, hy) || 1;
+          yaw = Math.atan2(hx / hl, -hy / hl);
         }
-        continue;
+        fpx = px; fpy = py; fY = pY; fyaw = yaw; vF = b.v;
       }
 
-      const seg = posAt(r.path, b.s, b.seg, _P);
-      b.seg = seg;
-      const dx = r.path.segDX[seg], dy = r.path.segDY[seg];
-      let yaw = Math.atan2(dx * b.dir, -dy * b.dir);
-      const yA = r.baseYs[seg], yB = r.baseYs[seg + 1];
-      const wy = yA + (yB - yA) * _P.t;
-      // right-hand lane: each direction rides on its own side of the centre
-      const latA = r.laneOffs[seg], latB = r.laneOffs[seg + 1];
-      const lat = (latA + (latB - latA) * _P.t) * b.dir;
-      let rx = dy * lat, ry = -dx * lat;
-      let px = _P.x + rx, py = _P.y + ry, pY = wy + 0.02;
-      if (b.settle) {
-        // blend arc end -> polyline state (position, heading, height)
-        const st = b.settle;
-        const f = Math.min(st.traveled / BUS_SETTLE_D, 1);
-        const w = f * f * (3 - 2 * f); // smoothstep
-        px = st.px + (px - st.px) * w;
-        py = st.py + (py - st.py) * w;
-        pY = st.y + 0.02 + (pY - (st.y + 0.02)) * w;
-        let hx = st.hx + (dx * b.dir - st.hx) * w;
-        let hy = st.hy + (dy * b.dir - st.hy) * w;
-        const hl = Math.hypot(hx, hy) || 1;
-        yaw = Math.atan2(hx / hl, -hy / hl);
+      // 22a3: record the drawn front heading. Its sources are already
+      // rate-limited (filleted route + curvature-limited speed, clamped
+      // swing arc, smoothstep settle blend, continuous 86-loop flip), so no
+      // extra slew is applied here; the heading probe reads this.
+      b.drawYaw = fyaw;
+
+      // ---- articulated rear section: trailer kinematics. The rear axle
+      // chases the hitch point TR_HITCH behind the front centre; its heading
+      // relaxes toward the front heading at vF/3.9 rad/s (clamped), so the
+      // tail cuts corners instead of tracking the path rigidly. Frozen at a
+      // standstill (dwell); seated rigidly behind the front on the first
+      // frame after spawn.
+      const tr = b.tr;
+      if (!tr.init) {
+        tr.th = fyaw;
+        tr.ax = fpx - TR_AXLE * Math.sin(fyaw);
+        tr.ay = fpy + TR_AXLE * Math.cos(fyaw);
+        tr.init = true;
+      } else if (vF > 1e-6 && dt > 0) {
+        let dth = (vF * dt / TR_HITCH_TO_AXLE) * Math.sin(fyaw - tr.th);
+        if (dth > TR_MAX_DTH) dth = TR_MAX_DTH;
+        else if (dth < -TR_MAX_DTH) dth = -TR_MAX_DTH;
+        tr.th += dth;
+        tr.ax += vF * dt * Math.sin(tr.th);
+        tr.ay -= vF * dt * Math.cos(tr.th);
       }
-      _m.makeRotationY(yaw);
-      _m.setPosition(px, pY, -py);
+      const rcx = tr.ax + TR_AXLE * Math.sin(tr.th);
+      const rcy = tr.ay - TR_AXLE * Math.cos(tr.th);
+
+      // ---- matrices: front body + display + headlight/beam, then the rear
+      // (trailer) body + taillight on its own heading
+      _m.makeRotationY(fyaw);
+      _m.setPosition(fpx, fY, -fpy);
       b.mesh.setMatrixAt(b.mi, _m);
       b.trimMesh.setMatrixAt(b.mi, _m);
       // stripe + display follow the body (display shows the route's own ref)
       if (b.stripeMesh) b.stripeMesh.setMatrixAt(b.mi, _m);
       if (b.displayMesh) b.displayMesh.setMatrixAt(b.displayI, _m);
       if (busHeadMesh) busHeadMesh.setMatrixAt(i, _m);
-      if (busTailMesh) busTailMesh.setMatrixAt(i, _m);
+      _m2.makeRotationY(tr.th);
+      _m2.setPosition(rcx, fY, -rcy);
+      if (b.rearMesh) b.rearMesh.setMatrixAt(b.mi, _m2);
+      if (b.rearTrimMesh) b.rearTrimMesh.setMatrixAt(b.mi, _m2);
+      if (b.rearStripeMesh) b.rearStripeMesh.setMatrixAt(b.mi, _m2);
+      if (busTailMesh) busTailMesh.setMatrixAt(i, _m2);
       if (beamMesh) {
-        _bm.makeRotationY(yaw);
+        _bm.makeRotationY(fyaw);
         _bm.scale(_bv.set(BEAM_W_BUS, 1, BEAM_LEN_BUS));
         _bm.setPosition(
-          px + Math.sin(yaw) * busFront, pY + 0.14, -py + Math.cos(yaw) * busFront);
+          fpx + Math.sin(fyaw) * busFront, fY + 0.14, -fpy + Math.cos(fyaw) * busFront);
         beamMesh.setMatrixAt(nLightCars + i, _bm);
       }
     }
     trolPaint.instanceMatrix.needsUpdate = true;
     trolTrim.instanceMatrix.needsUpdate = true;
     trolStripe.instanceMatrix.needsUpdate = true;
+    trolPaintR.instanceMatrix.needsUpdate = true;
+    trolTrimR.instanceMatrix.needsUpdate = true;
+    trolStripeR.instanceMatrix.needsUpdate = true;
     for (const d of displayMeshes.values()) {
       d.mesh.instanceMatrix.needsUpdate = true;
     }
     tramPaint.instanceMatrix.needsUpdate = true;
     tramTrim.instanceMatrix.needsUpdate = true;
     tramStripe.instanceMatrix.needsUpdate = true;
+    tramPaintR.instanceMatrix.needsUpdate = true;
+    tramTrimR.instanceMatrix.needsUpdate = true;
+    tramStripeR.instanceMatrix.needsUpdate = true;
     if (busHeadMesh) busHeadMesh.instanceMatrix.needsUpdate = true;
     if (busTailMesh) busTailMesh.instanceMatrix.needsUpdate = true;
     if (beamMesh) beamMesh.instanceMatrix.needsUpdate = true;
@@ -2902,16 +3670,43 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       for (let i = 0; i < nBuses; i++) {
         const b = buses[i];
         grab(b.mesh, b.mi, 'bus', i, {
-          dir: b.dir, s: b.s, mode: b.route.mode,
+          dir: b.dir, s: b.s, mode: b.route.mode, route: b.route.ref,
+          loopS: b.route.loopS >= 0 ? +b.route.loopS.toFixed(1) : null,
           swing: b.swing ? b.swing.phi : null,
           settle: b.settle ? b.settle.traveled : null,
         });
+        // articulated rear section: its own rendered heading (trailer yaw)
+        if (b.rearMesh) {
+          grab(b.rearMesh, b.mi, 'bus-rear', i, {
+            dir: b.dir, s: b.s, mode: b.route.mode, route: b.route.ref,
+          });
+        }
       }
       for (let i = 0; i < nCars; i++) {
         const c = cars[i];
         grab(carModels[c.style].paintMesh, c.slot, 'car', i, {
           dir: c.dir, s: c.s, turn: !!c.turn, di: c.di,
         });
+      }
+      return out;
+    },
+    // Read-only heading/speed snapshot for the 22a3 smooth-turn probe: the
+    // drawn yaw of every moving car and bus section (what the instance
+    // matrices receive) + the speed its position step is bounded by.
+    debugHeadings() {
+      const out = [];
+      for (let i = 0; i < nCars; i++) {
+        const c = cars[i];
+        if (c.parked) continue;
+        out.push({
+          kind: 'car', i, yaw: c.drawYaw, tyaw: c.pathYaw,
+          v: c.turn ? c.turn.v : c.v,
+        });
+      }
+      for (let i = 0; i < nBuses; i++) {
+        const b = buses[i];
+        out.push({ kind: 'bus', i, yaw: b.drawYaw, v: b.swing ? BUS_TURN_V : b.v });
+        if (b.rearMesh) out.push({ kind: 'bus-rear', i, yaw: b.tr.th, v: b.v });
       }
       return out;
     },
