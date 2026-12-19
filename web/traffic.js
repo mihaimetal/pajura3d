@@ -28,6 +28,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { Line2 } from 'three/addons/lines/Line2.js';
 import { LineGeometry } from 'three/addons/lines/LineGeometry.js';
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
+import { createVegetation } from './vegetation.js';
 
 // ------------------------------------------------------------------ constants
 
@@ -100,15 +101,15 @@ const SKIN_COLORS = [
 const TROLLEY_STRIPES = ['#2e7d4f', '#1f6fb2', '#b23a2f', '#e0b23c', '#00838f'];
 const TRAM_COLORS = ['#c8342b', '#e0b23c', '#3a6ea5', '#78909c'];
 
-// Trees: species (0 = round deciduous, 1 = tall oval, 2 = conic conifer),
-// a few greens, and the street kinds that get pavement tree rows.
+// Trees: street kinds that get pavement tree rows + old species codes
+// (0 = round deciduous, 1 = tall oval, 2 = conic conifer), mapped to
+// vegetation.js species at render time. Crowns come from vegetation.js.
 const TREE_ROAD_KINDS = new Set(['residential', 'tertiary', 'secondary']);
-const TREE_GREENS = [
-  '#4c7a3d', '#5d8a46', '#3f6d34', '#6b9450', '#557d3e', '#7aa05a', '#486f38',
-  '#59803f', '#679049', '#42683a',
-];
-const TREE_CONE_G = ['#3c5f33', '#456b38', '#375730']; // darker greens for conifers
 const TREE_CAP = 4200;          // max street-row trees (park/wood scatter on top)
+const COURT_STEP = 10;          // courtyard scatter: sampling grid step (m)
+const COURT_DENSITY = 200;      // courtyard: ~1 tree per 200 m² of open land
+const COURT_CAP = 2500;         // courtyard: hard cap (performance)
+const HEDGE_CAP = 2800;         // max total hedge length (m)
 const PAVE_INNER = 0.06;        // pavement strip: gap from the kerb line (m)
 const PAVE_W = 2.9;             // pavement strip: width (m)
 const PAVE_H = 0.12;            // pavement strip: height above the road (m)
@@ -2238,13 +2239,16 @@ export function createTraffic(THREE, scene, data, opts = {}) {
 
   // -------------------------------------------------------------- trees
 
-  // OSM has no individual trees here, so they are generated: rows along
-  // residential / tertiary / secondary streets (on the pavement, every ~8-12 m,
-  // skipped near crossings and stops) and scatter in `park` and `wood` areas
-  // (denser in wood). Low-poly, instanced, a few species and greens.
+  // Trees are placed here and rendered through vegetation.js (below): rows
+  // along residential / tertiary / secondary streets (on the pavement, every
+  // ~9-13 m, skipped near crossings and stops), scatter in `park` and `wood`
+  // areas (denser in wood), the individual OSM trees from the extract, and a
+  // seeded scatter in the open courtyards between blocks of flats. Hedges
+  // line a few pavement edges next to the greens.
   const treeXs = [], treeYs = [], treeZs = [], treeRot = [], treeScale = [], treeSp = [];
   const treeOwn = []; // road index each tree belongs to (-1: park/wood scatter)
   let nTrees = 0;
+  let nStreet = 0, nPark = 0; // per-kind counts (diagnostics only)
   function addTree(x, y, z, species, scale, own) {
     treeXs.push(x); treeYs.push(y); treeZs.push(z);
     treeRot.push(rng() * Math.PI * 2);
@@ -2297,6 +2301,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         const species = rng() < 0.12 ? 2 : (rng() < 0.45 ? 1 : 0);
         addTree(tx, 0.06, -ty, species, 0.8 + rng() * 0.5, tr.roadIdx);
         placedSide++;
+        nStreet++;
       }
     }
   }
@@ -2329,66 +2334,298 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         : (rng() < 0.15 ? 2 : (rng() < 0.5 ? 1 : 0));
       addTree(x, 0.31, -y, species, 0.75 + rng() * 0.65);
       placed++;
+      nPark++;
     }
   }
 
-  // trunk + crown meshes (crowns are white vertices tinted per instance)
-  const trunkGeom = new THREE.CylinderGeometry(0.09, 0.15, 1.8, 5);
-  trunkGeom.translate(0, 0.9, 0);
-  paintGeom(trunkGeom, THREE, '#6d4f33');
-  const trunkMesh = makeInstanced(trunkGeom,
-    new THREE.MeshLambertMaterial({ vertexColors: true }),
-    nTrees, 'traffic-tree-trunks', false);
-  trunkMesh.castShadow = true;
-  trunkMesh.receiveShadow = true;
+  // ---- extra tree content: helpers, OSM trees, courtyards, hedges ----
+  // Separate rng stream, so the existing `rng` sequence (shared with the car /
+  // pedestrian placement above and below) is not disturbed.
+  const rngVeg = mulberry32(917333);
 
-  const crownGeoms = [];
-  for (let sp = 0; sp < 3; sp++) {
-    let g;
-    if (sp === 2) {                       // conic conifer
-      g = new THREE.ConeGeometry(1.15, 3.1, 6);
-      g.translate(0, 3.0, 0);
-    } else if (sp === 1) {                // tall oval deciduous
-      g = new THREE.IcosahedronGeometry(1.0, 0);
-      g.scale(1.05, 1.6, 1.05);
-      g.translate(0, 3.0, 0);
-    } else {                              // round deciduous
-      g = new THREE.IcosahedronGeometry(1.4, 0);
-      g.translate(0, 2.7, 0);
+  function areaBB(ring) {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const p of ring) {
+      if (p[0] < minX) minX = p[0];
+      if (p[0] > maxX) maxX = p[0];
+      if (p[1] < minY) minY = p[1];
+      if (p[1] > maxY) maxY = p[1];
     }
-    paintGeom(g, THREE, '#ffffff');
-    crownGeoms.push(g);
+    return { ring, minX, minY, maxX, maxY };
   }
-  const crownMat = new THREE.MeshLambertMaterial({ vertexColors: true });
-  const spCounts = [0, 0, 0];
-  for (const sp of treeSp) spCounts[sp]++;
-  const crownMeshes = crownGeoms.map((g, sp) =>
-    makeInstanced(g, crownMat, spCounts[sp], 'traffic-tree-crowns-' + sp, false));
-  for (const cm of crownMeshes) {
-    cm.castShadow = true;
-    cm.receiveShadow = true;
+  const greenBB = greenAreas.map((a) => areaBB(a.ring));
+
+  // Building spatial hash: cell -> building indices whose padded bbox touches
+  // the cell. The pad (>= the 4 m clearance used below) guarantees that a
+  // query at (x, y) sees every nearby building by scanning its own cell only.
+  const BC_CELL = 20, BC_PAD = 6;
+  const bAll = []; // { ring, minX, minY, maxX, maxY, res }
+  const bGrid = new Map();
+  for (const b of (data.buildings || [])) {
+    if (!b || !Array.isArray(b.ring) || b.ring.length < 3) continue;
+    const bb = areaBB(b.ring);
+    bb.res = b.type === 'apartments' || b.type === 'residential' ||
+      b.type === 'house';
+    const i = bAll.length;
+    bAll.push(bb);
+    const gx0 = Math.floor((bb.minX - BC_PAD) / BC_CELL);
+    const gx1 = Math.floor((bb.maxX + BC_PAD) / BC_CELL);
+    const gy0 = Math.floor((bb.minY - BC_PAD) / BC_CELL);
+    const gy1 = Math.floor((bb.maxY + BC_PAD) / BC_CELL);
+    for (let gx = gx0; gx <= gx1; gx++) {
+      for (let gy = gy0; gy <= gy1; gy++) {
+        const k = gx + ':' + gy;
+        let a = bGrid.get(k);
+        if (!a) { a = []; bGrid.set(k, a); }
+        a.push(i);
+      }
+    }
+  }
+  function bldAtCell(x, y, fn) {
+    const a = bGrid.get(Math.floor(x / BC_CELL) + ':' + Math.floor(y / BC_CELL));
+    if (!a) return;
+    for (let k = 0; k < a.length; k++) fn(bAll[a[k]]);
+  }
+  function insideAnyBuilding(x, y) {
+    let hit = false;
+    bldAtCell(x, y, (b) => {
+      if (!hit && pointInRing(x, y, b.ring)) hit = true;
+    });
+    return hit;
+  }
+  // >= minD from any building footprint: bbox distance is a safe lower bound
+  // (bbox contains the ring), inside-the-ring always rejects
+  function clearOfBuildings(x, y, minD) {
+    let ok = true;
+    bldAtCell(x, y, (b) => {
+      if (!ok) return;
+      if (pointInRing(x, y, b.ring)) { ok = false; return; }
+      const dx = Math.max(b.minX - x, 0, x - b.maxX);
+      const dy = Math.max(b.minY - y, 0, y - b.maxY);
+      if (dx * dx + dy * dy < minD * minD) ok = false;
+    });
+    return ok;
+  }
+  // >= minCount residential buildings whose bbox is within maxD of (x, y)
+  const bStamp = new Int32Array(bAll.length);
+  let bGen = 0;
+  function resNearby(x, y, maxD, minCount) {
+    bGen++;
+    const gx = Math.floor(x / BC_CELL), gy = Math.floor(y / BC_CELL);
+    const span = Math.ceil(maxD / BC_CELL);
+    const md2 = maxD * maxD;
+    let count = 0;
+    for (let ax = -span; ax <= span; ax++) {
+      for (let ay = -span; ay <= span; ay++) {
+        const a = bGrid.get((gx + ax) + ':' + (gy + ay));
+        if (!a) continue;
+        for (let k = 0; k < a.length; k++) {
+          const i = a[k];
+          if (bStamp[i] === bGen) continue;
+          bStamp[i] = bGen;
+          const b = bAll[i];
+          if (!b.res) continue;
+          const dx = Math.max(b.minX - x, 0, x - b.maxX);
+          const dy = Math.max(b.minY - y, 0, y - b.maxY);
+          if (dx * dx + dy * dy > md2) continue;
+          if (++count >= minCount) return true;
+        }
+      }
+    }
+    return count >= minCount;
   }
 
-  const perSp = [0, 0, 0];
+  // Real OSM trees: the extract carries individual trees as [x, y] scene
+  // points -> world (x, -y). Same idea as the generated ones: none on a
+  // carriageway, none inside a building.
+  let nOsm = 0;
+  {
+    for (const t of (data.trees || [])) {
+      if (!t || t.length !== 2) continue;
+      const x = t[0], y = t[1];
+      if (insideExtendedCarriageway(x, y, -1)) continue;
+      if (insideAnyBuilding(x, y)) continue;
+      let ty = 0.06; // ground / pavement level, like the street rows...
+      for (const g of greenBB) {
+        if (x >= g.minX && x <= g.maxX && y >= g.minY && y <= g.maxY &&
+            pointInRing(x, y, g.ring)) { ty = 0.31; break; } // ...in greens
+      }
+      const species = rngVeg() < 0.15 ? 2 : (rngVeg() < 0.45 ? 1 : 0);
+      addTree(x, ty, -y, species, 0.8 + rngVeg() * 0.6, -1);
+      nOsm++;
+    }
+  }
+
+  // Courtyard trees: open land between blocks of flats. Deterministic scatter
+  // on a 10 m grid over the residential buildings' extent; a spot qualifies
+  // when it is >= 4 m from any building footprint, off every carriageway, out
+  // of parking/pitch areas, >= 3 m from entrances, and in residential context
+  // (>= 2 residential buildings within 70 m). Density ~1 tree per
+  // COURT_DENSITY m² of qualifying land, capped at COURT_CAP.
+  let nCourt = 0;
+  {
+    const entPts = (data.entrances || []).filter((e) => e && e.length === 2);
+    const paBB = [];
+    for (const a of (data.areas || [])) {
+      if (!a || (a.cat !== 'parking' && a.cat !== 'pitch')) continue;
+      if (Array.isArray(a.ring) && a.ring.length >= 3) paBB.push(areaBB(a.ring));
+    }
+    function spotOk(x, y) {
+      if (insideExtendedCarriageway(x, y, -1)) return false;
+      if (!clearOfBuildings(x, y, 4)) return false;
+      for (const e of entPts) {
+        const dx = e[0] - x, dy = e[1] - y;
+        if (dx * dx + dy * dy < 9) return false;
+      }
+      for (const g of paBB) {
+        if (x >= g.minX && x <= g.maxX && y >= g.minY && y <= g.maxY &&
+            pointInRing(x, y, g.ring)) return false;
+      }
+      return true;
+    }
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const b of bAll) {
+      if (!b.res) continue;
+      if (b.minX < minX) minX = b.minX;
+      if (b.maxX > maxX) maxX = b.maxX;
+      if (b.minY < minY) minY = b.minY;
+      if (b.maxY > maxY) maxY = b.maxY;
+    }
+    if (minX < maxX) {
+      minX -= 60; minY -= 60; maxX += 60; maxY += 60;
+      const cands = [];
+      for (let x = minX; x <= maxX; x += COURT_STEP) {
+        for (let y = minY; y <= maxY; y += COURT_STEP) {
+          if (!spotOk(x, y)) continue;
+          if (!resNearby(x, y, 70, 2)) continue;
+          cands.push(x, y);
+        }
+      }
+      const nC = cands.length >> 1;
+      const want = Math.min(COURT_CAP,
+        Math.round(nC * COURT_STEP * COURT_STEP / COURT_DENSITY));
+      const p = nC ? Math.min(1, want / nC) : 0;
+      for (let i = 0; i < cands.length; i += 2) {
+        if (rngVeg() >= p) continue;
+        const jx = cands[i] + (rngVeg() - 0.5) * 5;
+        const jy = cands[i + 1] + (rngVeg() - 0.5) * 5;
+        if (!spotOk(jx, jy)) continue; // jitter may clip a guard
+        const species = rngVeg() < 0.12 ? 2 : (rngVeg() < 0.4 ? 1 : 0);
+        addTree(jx, 0.31, -jy, species, 0.85 + rngVeg() * 0.55, -1);
+        nCourt++;
+      }
+    }
+  }
+
+  // Hedges: clipped strips along a few pavement edges next to green/park
+  // areas - 0.6 m outside the pavement edge, on the side away from the road -
+  // plus the north (left) pavement of Strada Pajurei around scene
+  // (300-380, 270-280). Modest total length (HEDGE_CAP).
+  const hedgeRuns = [];
+  {
+    let hedgeLen = 0;
+    const H_STEP = 3, H_MIN = 12, H_PROBE = 2.2;
+    function takeRun(run) {
+      let L = 0;
+      for (let i = 1; i < run.length; i++) {
+        L += Math.hypot(run[i][0] - run[i - 1][0], run[i][1] - run[i - 1][1]);
+      }
+      if (run.length >= 2 && L >= H_MIN && hedgeLen + L <= HEDGE_CAP) {
+        hedgeRuns.push(run);
+        hedgeLen += L;
+      }
+    }
+    // Walk one side of one road: offset onto the verge just outside the
+    // pavement strip. `side(dx)` picks the side (null = skip the sample),
+    // `want(ox, oy, px, py, cx, cy)` decides per sample (false breaks the
+    // run); (px, py) probes H_PROBE m further out along the same normal.
+    function hedgeAlong(tr, side, want) {
+      const path = tr.path;
+      const off = tr.w / 2 + PAVE_INNER + PAVE_W + 0.6;
+      const pr = off + H_PROBE;
+      let run = [];
+      let hint = 0;
+      for (let s = 2; s <= path.len - 2; s += H_STEP) {
+        const seg = posAt(path, s, hint, _P);
+        hint = seg;
+        const cx = _P.x, cy = _P.y;
+        const dx = path.segDX[seg], dy = path.segDY[seg];
+        const sgn = side(dx);
+        if (sgn == null ||
+            insideExtendedCarriageway(
+              cx + dy * sgn * off, cy - dx * sgn * off, tr.roadIdx, dx, dy) ||
+            insideAnyBuilding(
+              cx + dy * sgn * off, cy - dx * sgn * off) ||
+            !want(cx + dy * sgn * off, cy - dx * sgn * off,
+              cx + dy * sgn * pr, cy - dx * sgn * pr, cx, cy)) {
+          if (run.length) { takeRun(run); run = []; }
+          continue;
+        }
+        run.push([cx + dy * sgn * off, -(cy - dx * sgn * off)]); // world [x, z]
+      }
+      if (run.length) takeRun(run);
+    }
+    const pajureiRe = /^strada pajurei$/i;
+    for (const tr of treeRoads) {
+      const r = data.roads[tr.roadIdx];
+      if (r && pajureiRe.test(String(r.name || ''))) {
+        // forced: north pavement of Strada Pajurei in the (300-380, 270-280)
+        // window. North = larger scene y; pick per sample the side whose
+        // normal points to +y (the street runs ~E-W there).
+        hedgeAlong(tr,
+          (dx) => (dx < 0 ? 1 : (dx > 0 ? -1 : 1)),
+          (ox, oy, px, py, cx, cy) =>
+            cx >= 296 && cx <= 384 && cy >= 258 && cy <= 288);
+      } else {
+        // only the edges next to a green/park area
+        const inGreen = (px, py) => {
+          for (const g of greenBB) {
+            if (px >= g.minX && px <= g.maxX && py >= g.minY && py <= g.maxY &&
+                pointInRing(px, py, g.ring)) return true;
+          }
+          return false;
+        };
+        for (const sgn of [1, -1]) {
+          hedgeAlong(tr, () => sgn, (ox, oy, px, py) => inGreen(px, py));
+        }
+      }
+    }
+  }
+
+  // ---- rendering: vegetation.js ----
+  // Mature leafy trees (instanced, LOD, wind sway) instead of the old
+  // icosahedron/cone crowns. The old species codes map to a seeded mix:
+  // 0 -> lime/chestnut/plane/maple, 1 -> poplar/birch, 2 -> spruce. Heights
+  // 12-20 m, driven by the old per-tree scale; trunks keep their old base Y
+  // (pavement strip / ground).
+  const VEG_MIX = [
+    ['lime', 'chestnut', 'plane', 'maple'],
+    ['poplar', 'birch'],
+    ['spruce'],
+  ];
+  const veg = createVegetation(THREE, { night });
   for (let i = 0; i < nTrees; i++) {
-    const sc = treeScale[i];
-    _m.makeRotationY(treeRot[i]);
-    _m.scale(_v.set(sc, sc, sc));
-    _m.setPosition(treeXs[i], treeYs[i], treeZs[i]);
-    trunkMesh.setMatrixAt(i, _m);
-    const sp = treeSp[i];
-    crownMeshes[sp].setMatrixAt(perSp[sp], _m);
-    const pal = sp === 2 ? TREE_CONE_G : TREE_GREENS;
-    _col.set(pal[(rng() * pal.length) | 0]);
-    _col.multiplyScalar(0.9 + rng() * 0.2);
-    crownMeshes[sp].setColorAt(perSp[sp], _col);
-    perSp[sp]++;
+    const mix = VEG_MIX[treeSp[i]];
+    veg.addTree(treeXs[i], treeZs[i], {
+      species: mix[(rngVeg() * mix.length) | 0],
+      height: 12 + (treeScale[i] - 0.7) * 11,
+      seed: i,
+      y: treeYs[i],
+    });
   }
-  trunkMesh.instanceMatrix.needsUpdate = true;
-  for (const cm of crownMeshes) {
-    cm.instanceMatrix.needsUpdate = true;
-    if (cm.instanceColor) cm.instanceColor.needsUpdate = true;
+  let hedgeM = 0;
+  for (const run of hedgeRuns) {
+    veg.addHedge(run);
+    for (let i = 1; i < run.length; i++) {
+      hedgeM += Math.hypot(run[i][0] - run[i - 1][0],
+        run[i][1] - run[i - 1][1]);
+    }
   }
+  const vegGroup = veg.build();
+  scene.add(vegGroup);
+  console.log('[traffic] vegetation: rows=' + nStreet + ', park=' + nPark +
+    ', osm=' + nOsm + ', courtyard=' + nCourt + ', hedges=' +
+    hedgeRuns.length + ' runs / ' + Math.round(hedgeM) + ' m');
 
   // ----------------------------------------------------- parked cars in lots
 
@@ -2558,13 +2795,19 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       if (lampPostMesh) lampPostMesh.visible = night;
       if (poolMesh) poolMesh.visible = night;
       if (fillMesh) fillMesh.visible = night;
+      veg.setNight(night);
     },
+    // vegetation (trees + hedges) lives in its own group added to the scene;
+    // app.js drives veg.update(elapsedTime, camera) per frame
+    veg,
     // LineMaterial needs the drawing-buffer size for its px linewidth
     setResolution(w, h) {
       wireLineMat.resolution.set(Math.max(w, 1), Math.max(h, 1));
     },
     dispose() {
       scene.remove(group);
+      scene.remove(vegGroup);
+      veg.dispose();
       group.traverse((o) => {
         if (o.isInstancedMesh) o.dispose();
       });

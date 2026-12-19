@@ -1431,6 +1431,7 @@ function tick() {
   }
 
   if (traffic) traffic.update(dt, clock.elapsedTime);
+  if (traffic && traffic.veg) traffic.veg.update(clock.elapsedTime, camera);
   updateSunShadow();
   if (composer) composer.render();
   else renderer.render(scene, camera);
@@ -1907,6 +1908,7 @@ async function buildWorld() {
     let tSim = 0;
     while (tSim < simSec) {
       traffic.update(step, tSim);
+      if (traffic && traffic.veg) traffic.veg.update(tSim, camera);
       tSim += step;
     }
   }
