@@ -504,6 +504,78 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     }
   }
 
+  // Extended carriageway set: EVERY drivable road (regardless of length) plus
+  // the trolleybus/tram corridors (hw 4.5 m). Used by the pavement trim and
+  // the on-carriageway audit; `driv` (len >= 30) stays as-is for walkers.
+  // Transit pieces have no `road` key -> their segments get owner -2, never
+  // excluded; drivable-road segments get owner = road index.
+  // Built here (before car/tree/pavement placement) so spawn guards can use it.
+  const cSegAX = [], cSegAY = [], cSegBX = [], cSegBY = [], cSegHW = [], cSegOWN = [];
+  const CCELL = 8; // grid cell (m) for fast queries
+  const cGrid = new Map();
+  let pavParallel = 0; // pavement samples left on a parallel/overlapping ribbon
+  {
+    const push = (ax, ay, bx, by, hw, own) => {
+      const i = cSegAX.length;
+      cSegAX.push(ax); cSegAY.push(ay); cSegBX.push(bx); cSegBY.push(by);
+      cSegHW.push(hw); cSegOWN.push(own);
+      const pad = hw + 0.5;
+      const gx0 = Math.floor((Math.min(ax, bx) - pad) / CCELL);
+      const gx1 = Math.floor((Math.max(ax, bx) + pad) / CCELL);
+      const gy0 = Math.floor((Math.min(ay, by) - pad) / CCELL);
+      const gy1 = Math.floor((Math.max(ay, by) + pad) / CCELL);
+      for (let gx = gx0; gx <= gx1; gx++) {
+        for (let gy = gy0; gy <= gy1; gy++) {
+          const key = gx + ':' + gy;
+          let b = cGrid.get(key);
+          if (!b) { b = []; cGrid.set(key, b); }
+          b.push(i);
+        }
+      }
+    };
+    allRoads.forEach((r, ri) => {
+      if (!r.pts || r.pts.length < 2 || !isDrivable(r.kind)) return;
+      const pts = r.pts;
+      const hw = Math.max(r.w || 4, 3) / 2;
+      for (let i = 1; i < pts.length; i++) {
+        push(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1], hw, ri);
+      }
+    });
+    const TRANSIT_HW = 4.5;
+    for (const t of (data.transit || [])) {
+      if (!t || (t.mode !== 'trolleybus' && t.mode !== 'tram') ||
+          !t.pts || t.pts.length < 2) continue;
+      const pts = t.pts;
+      for (let i = 1; i < pts.length; i++) {
+        push(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1], TRANSIT_HW, -2);
+      }
+    }
+  }
+  // Is (x,y) inside a carriageway belonging to another road? Optional parallel
+  // gate: with (tx,ty) = travel direction, segments nearly parallel to it
+  // (|dot| > 0.94) are medians/divided roads, not crossings -> not reported.
+  function insideExtendedCarriageway(x, y, ownerIdx, tx, ty) {
+    const b = cGrid.get(Math.floor(x / CCELL) + ':' + Math.floor(y / CCELL));
+    if (!b) return false;
+    const gate = tx != null;
+    for (let k = 0; k < b.length; k++) {
+      const i = b[k];
+      if (cSegOWN[i] === ownerIdx) continue;
+      const ax = cSegAX[i], ay = cSegAY[i];
+      const dx = cSegBX[i] - ax, dy = cSegBY[i] - ay;
+      const L2 = dx * dx + dy * dy;
+      let t = L2 > 1e-12 ? ((x - ax) * dx + (y - ay) * dy) / L2 : 0;
+      if (t < 0) t = 0; else if (t > 1) t = 1;
+      const qx = ax + dx * t - x, qy = ay + dy * t - y;
+      if (qx * qx + qy * qy < cSegHW[i] * cSegHW[i]) {
+        if (!gate) return true;
+        const L = Math.sqrt(L2) || 1;
+        if (Math.abs((dx / L) * tx + (dy / L) * ty) <= 0.94) return true;
+      }
+    }
+    return false;
+  }
+
   // -------------------------------------------------------------- shared scratch
 
   const _m = new THREE.Matrix4();
@@ -580,10 +652,18 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       if (rng() < 0.3) continue; // not every spot is taken
       const dir = rng() < 0.5 ? 1 : -1;
       const side = rng() < 0.5 ? 1 : -1;
+      const lane = side * (d.w / 2 - 1.15);
+      // skip spots that fall inside ANOTHER carriageway (junction mouths,
+      // side-road merge areas, ...); same lane*dir offset formula as the
+      // on-carriageway audit at the bottom of this file
+      const pseg = posAt(d.path, s, 0, _P);
+      const pdx = d.path.segDX[pseg], pdy = d.path.segDY[pseg];
+      const ppx = _P.x + pdy * lane * dir;
+      const ppy = _P.y - pdx * lane * dir;
+      if (insideExtendedCarriageway(ppx, ppy, d.roadIdx)) continue;
       cars.push({
         parked: true, di, s, dir,
-        lane: side * (d.w / 2 - 1.15),
-        speed: 0, seg: 0,
+        lane, speed: 0, seg: 0,
       });
       nParked++;
       perRoad++;
@@ -834,77 +914,6 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       const qx = ax + dx * t - x, qy = ay + dy * t - y;
       const lim = dSegHW[i] + margin;
       if (qx * qx + qy * qy < lim * lim) return true;
-    }
-    return false;
-  }
-
-  // Extended carriageway set: EVERY drivable road (regardless of length) plus
-  // the trolleybus/tram corridors (hw 4.5 m). Used by the pavement trim and
-  // the on-carriageway audit; `driv` (len >= 30) stays as-is for walkers.
-  // Transit pieces have no `road` key -> their segments get owner -2, never
-  // excluded; drivable-road segments get owner = road index.
-  const cSegAX = [], cSegAY = [], cSegBX = [], cSegBY = [], cSegHW = [], cSegOWN = [];
-  const CCELL = 8; // grid cell (m) for fast queries
-  const cGrid = new Map();
-  let pavParallel = 0; // pavement samples left on a parallel/overlapping ribbon
-  {
-    const push = (ax, ay, bx, by, hw, own) => {
-      const i = cSegAX.length;
-      cSegAX.push(ax); cSegAY.push(ay); cSegBX.push(bx); cSegBY.push(by);
-      cSegHW.push(hw); cSegOWN.push(own);
-      const pad = hw + 0.5;
-      const gx0 = Math.floor((Math.min(ax, bx) - pad) / CCELL);
-      const gx1 = Math.floor((Math.max(ax, bx) + pad) / CCELL);
-      const gy0 = Math.floor((Math.min(ay, by) - pad) / CCELL);
-      const gy1 = Math.floor((Math.max(ay, by) + pad) / CCELL);
-      for (let gx = gx0; gx <= gx1; gx++) {
-        for (let gy = gy0; gy <= gy1; gy++) {
-          const key = gx + ':' + gy;
-          let b = cGrid.get(key);
-          if (!b) { b = []; cGrid.set(key, b); }
-          b.push(i);
-        }
-      }
-    };
-    allRoads.forEach((r, ri) => {
-      if (!r.pts || r.pts.length < 2 || !isDrivable(r.kind)) return;
-      const pts = r.pts;
-      const hw = Math.max(r.w || 4, 3) / 2;
-      for (let i = 1; i < pts.length; i++) {
-        push(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1], hw, ri);
-      }
-    });
-    const TRANSIT_HW = 4.5;
-    for (const t of (data.transit || [])) {
-      if (!t || (t.mode !== 'trolleybus' && t.mode !== 'tram') ||
-          !t.pts || t.pts.length < 2) continue;
-      const pts = t.pts;
-      for (let i = 1; i < pts.length; i++) {
-        push(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1], TRANSIT_HW, -2);
-      }
-    }
-  }
-  // Is (x,y) inside a carriageway belonging to another road? Optional parallel
-  // gate: with (tx,ty) = travel direction, segments nearly parallel to it
-  // (|dot| > 0.94) are medians/divided roads, not crossings -> not reported.
-  function insideExtendedCarriageway(x, y, ownerIdx, tx, ty) {
-    const b = cGrid.get(Math.floor(x / CCELL) + ':' + Math.floor(y / CCELL));
-    if (!b) return false;
-    const gate = tx != null;
-    for (let k = 0; k < b.length; k++) {
-      const i = b[k];
-      if (cSegOWN[i] === ownerIdx) continue;
-      const ax = cSegAX[i], ay = cSegAY[i];
-      const dx = cSegBX[i] - ax, dy = cSegBY[i] - ay;
-      const L2 = dx * dx + dy * dy;
-      let t = L2 > 1e-12 ? ((x - ax) * dx + (y - ay) * dy) / L2 : 0;
-      if (t < 0) t = 0; else if (t > 1) t = 1;
-      const qx = ax + dx * t - x, qy = ay + dy * t - y;
-      if (qx * qx + qy * qy < cSegHW[i] * cSegHW[i]) {
-        if (!gate) return true;
-        const L = Math.sqrt(L2) || 1;
-        if (Math.abs((dx / L) * tx + (dy / L) * ty) <= 0.94) return true;
-      }
     }
     return false;
   }
@@ -1570,7 +1579,6 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       sResume: flag === 1 ? r.path.len - 0.5 : 0.5,
       newDir: -b.dir,
     };
-    void mx; void my;
   }
 
   function updateBusSwing(b, dt) {
@@ -2062,6 +2070,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         const off = tr.w / 2 + 1.9; // on the pavement strip
         const tx = cx + dy * sideSign * off;
         const ty = cy - dx * sideSign * off;
+        // never leave a row tree on another road's carriageway (junctions)
+        if (insideExtendedCarriageway(tx, ty, tr.roadIdx)) continue;
         if (nearPoint(crossPts, tx, ty, 7 * 7)) continue; // keep crossings clear
         if (nearPoint(stopPts, tx, ty, 9 * 9)) continue;  // keep stops clear
         const species = rng() < 0.12 ? 2 : (rng() < 0.45 ? 1 : 0);
@@ -2092,6 +2102,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       const x = minX + rng() * (maxX - minX);
       const y = minY + rng() * (maxY - minY);
       if (!pointInRing(x, y, a.ring)) continue;
+      // park/wood rings may overlap roads - keep scatter trees off carriageways
+      if (insideExtendedCarriageway(x, y, -1)) continue;
       const species = a.cat === 'wood'
         ? (rng() < 0.5 ? 2 : (rng() < 0.5 ? 1 : 0))
         : (rng() < 0.15 ? 2 : (rng() < 0.5 ? 1 : 0));
@@ -2183,6 +2195,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         const x = minX + rng() * (maxX - minX);
         const y = minY + rng() * (maxY - minY);
         if (!pointInRing(x, y, a.ring)) continue;
+        // parking rings may touch roads - keep lot cars off carriageways
+        if (insideExtendedCarriageway(x, y, -1)) continue;
         let clash = false;
         for (const o of lotSpots) {
           const dx = o.x - x, dy = o.y - y;
@@ -2227,7 +2241,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       const dx = d.path.segDX[seg], dy = d.path.segDY[seg];
       const x = _P.x + dy * c.lane * c.dir;
       const y = _P.y - dx * c.lane * c.dir;
-      if (insideExtendedCarriageway(x, y, c.di)) auditParked++;
+      // owner = the road's allRoads index (same numbering as cSegOWN)
+      if (insideExtendedCarriageway(x, y, d.roadIdx)) auditParked++;
     }
     for (const o of lotSpots) {
       if (insideExtendedCarriageway(o.x, o.y, -1)) auditLots++;
@@ -2248,7 +2263,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   const onCarriageway =
     pavParallel + auditParked + auditLots + auditTrees + auditWalkers;
   console.log('[traffic] on-carriageway: pavement=' + pavParallel +
-    ', parked=' + (auditParked + auditLots) +
+    ', parked=' + auditParked + ', lots=' + auditLots +
     ', trees=' + auditTrees + ', walkers=' + auditWalkers +
     ' (total=' + onCarriageway + ')');
 
@@ -2276,6 +2291,35 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       updateCars(step);
       updatePeople(step);
       updateBuses(step);
+    },
+    // Test hook: rendered pose (x, y, z, yaw) + state of every bus and car,
+    // used by the smooth-turn probes in .shots/h/ (no gameplay meaning).
+    debugVehicles() {
+      const out = [];
+      const grab = (mesh, i, kind, ref, extra) => {
+        mesh.getMatrixAt(i, _m);
+        const e = _m.elements;
+        out.push(Object.assign({
+          kind, ref,
+          x: e[12], y: e[13], z: e[14],
+          yaw: Math.atan2(e[8], e[10]),
+        }, extra));
+      };
+      for (let i = 0; i < nBuses; i++) {
+        const b = buses[i];
+        grab(b.mesh, b.mi, 'bus', i, {
+          dir: b.dir, s: b.s, mode: b.route.mode,
+          swing: b.swing ? b.swing.phi : null,
+          settle: b.settle ? b.settle.traveled : null,
+        });
+      }
+      for (let i = 0; i < nCars; i++) {
+        const c = cars[i];
+        grab(carsMesh, i, 'car', i, {
+          dir: c.dir, s: c.s, turn: !!c.turn, di: c.di,
+        });
+      }
+      return out;
     },
     setVisible(v) {
       visible = !!v;

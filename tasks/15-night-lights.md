@@ -21,3 +21,7 @@ Edit only `web/*.js`, `web/*.html`, `web/style.css`. End with a summary.
 **CPU:** headless Chrome with SwiftShader (software GL) eats the user's CPU. Take screenshots with
 `HWGL=1 BASE=http://localhost:<port> node .shots/h/shot.js <hash> <out.png>` (real GPU), use SwiftShader only if the GPU
 path fails, take only the shots you need, and make sure no Chrome or `http.server` you started is left running at the end.
+
+**Never block on a background process** (task 14 hung for an hour waiting on its own `http.server`): start the web
+server as `timeout 900 python3 -m http.server -d web <port> >/dev/null 2>&1 &` (it dies by itself), never wait for or
+read the output of a background server, and kill it when you are done.

@@ -17,3 +17,7 @@ Check with real-GPU headless screenshots (`HWGL=1 BASE=http://localhost:8780 nod
 default view, `#street`, `#pajurei24`, `#night`, and a church; open them and compare with the previous shots. Save as
 `.shots/fix21-*.png`. Edit only `web/`. Leave no Chrome or `http.server` running. End with a table: item, status
 (fixed / already fixed / not a bug), how it was checked.
+
+**Never block on a background process** (task 14 hung for an hour waiting on its own `http.server`): start the web
+server as `timeout 900 python3 -m http.server -d web <port> >/dev/null 2>&1 &` (it dies by itself), never wait for or
+read the output of a background server, and kill it when you are done.

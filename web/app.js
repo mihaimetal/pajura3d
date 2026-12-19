@@ -1830,6 +1830,7 @@ async function buildWorld() {
     get nightMode() { return nightMode; },
     get usePost() { return usePost; },
     get sceneData() { return sceneData; },
+    get traffic() { return traffic; },
     project(x, y, z) {
       const v = new THREE.Vector3(x, y, z).project(camera);
       return [+v.x.toFixed(3), +v.y.toFixed(3)];

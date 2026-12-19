@@ -53,3 +53,7 @@ Keep 60 fps on the overview (report frame times). Edit only `web/` (not `web/sce
 
 **CPU:** take screenshots with `HWGL=1 BASE=http://localhost:8777 node .shots/h/shot.js pajurei24 <out.png>` (real
 GPU), only the ones you need, and leave no Chrome or `http.server` you started running at the end. End with a summary.
+
+**Never block on a background process** (task 14 hung for an hour waiting on its own `http.server`): start the web
+server as `timeout 900 python3 -m http.server -d web <port> >/dev/null 2>&1 &` (it dies by itself), never wait for or
+read the output of a background server, and kill it when you are done.
