@@ -614,21 +614,25 @@ function makeWalkInjector(personUniforms) {
       'float hc = cos(ha), hs = sin(ha);\n' +
       'vec3 hp = transformed - aPivot;\n' +
       'transformed = vec3(hc * hp.x + hs * hp.z, hp.y, -hs * hp.x + hc * hp.z) + aPivot;\n' +
+      // knee bend (aLimb.y = 1, lower leg only): rotate around aPivot2 in
+      // the same YZ-plane convention, in REST space BEFORE the hip swing, so
+      // the swing carries thigh+shin together and the shin stays attached at
+      // the knee even after the swing has moved it (rotating around the
+      // static aPivot2 after the swing detached the shin). * aMove: the knees
+      // stay straight while standing (no idle marching). The person faces
+      // +Z, so a positive swing angle moves the foot towards -Z (backwards):
+      // the shin bends (trails) while the leg swings FORWARD, i.e. when
+      // sin(phase) * sign(swing) < 0, and straightens through the stance
+      // phase. Feet stay near the ground because the swing pivot is the hip.
+      'float ka = 0.9 * aLimb.y * aMove * max(0.0, -sin(uTime * aFreq + aPhase) * sign(aLimb.x));\n' +
+      'float kc = cos(ka), ks = sin(ka);\n' +
+      'vec3 kp = transformed - aPivot2;\n' +
+      'transformed = vec3(kp.x, kc * kp.y - ks * kp.z, ks * kp.y + kc * kp.z) + aPivot2;\n' +
       // limb swing around aPivot in the YZ plane (the main gait motion)
       'float waP = aLimb.x * sin(uTime * aFreq + aPhase) * aMove;\n' +
       'float wcP = cos(waP), wsP = sin(waP);\n' +
       'vec3 pv = transformed - aPivot;\n' +
       'transformed = vec3(pv.x, wcP * pv.y - wsP * pv.z, wsP * pv.y + wcP * pv.z) + aPivot;\n' +
-      // knee bend (aLimb.y = 1, lower leg only): rotate around aPivot2 in
-      // the same YZ-plane convention. The person faces +Z, so a positive
-      // swing angle moves the foot towards -Z (backwards): the shin bends
-      // (trails) while the leg swings FORWARD, i.e. when sin(phase) *
-      // sign(swing) < 0, and straightens through the stance phase. Feet stay
-      // near the ground because the swing pivot is still the hip.
-      'float ka = 0.9 * aLimb.y * max(0.0, -sin(uTime * aFreq + aPhase) * sign(aLimb.x));\n' +
-      'float kc = cos(ka), ks = sin(ka);\n' +
-      'vec3 kp = transformed - aPivot2;\n' +
-      'transformed = vec3(kp.x, kc * kp.y - ks * kp.z, ks * kp.y + kc * kp.z) + aPivot2;\n' +
       // vertical bob for torso/head (limbs keep their feet near the ground),
       // plus a subtle idle sway while standing (aMove = 0)
       'float bobW = clamp(1.0 - abs(aLimb.x) * 3.0, 0.0, 1.0);\n' +
@@ -841,12 +845,12 @@ export function createModels(THREE) {
   const injectWalk = makeWalkInjector(personUniforms);
   const personMat = track(new THREE.MeshLambertMaterial({ vertexColors: true }));
   personMat.onBeforeCompile = injectWalk;
-  personMat.customProgramCacheKey = () => 'paj-person-walk-v2';
+  personMat.customProgramCacheKey = () => 'paj-person-walk-v3';
   const personDepth = track(new THREE.MeshDepthMaterial({
     depthPacking: THREE.RGBADepthPacking,
   }));
   personDepth.onBeforeCompile = injectWalk;
-  personDepth.customProgramCacheKey = () => 'paj-person-depth-walk-v2';
+  personDepth.customProgramCacheKey = () => 'paj-person-depth-walk-v3';
 
   // route-number display textures/materials, cached per text
   const routeTextures = new Map();
