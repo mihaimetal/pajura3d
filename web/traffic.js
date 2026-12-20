@@ -1039,7 +1039,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         _bm.makeRotationY(dyaw);
         _bm.scale(_bv.set(BEAM_W_CAR, 1, BEAM_LEN_CAR));
         _bm.setPosition(
-          wx + Math.sin(dyaw) * c.front, wy + 0.14, wz + Math.cos(dyaw) * c.front);
+          wx + Math.sin(dyaw) * c.front, wy + 0.03, wz + Math.cos(dyaw) * c.front);
         beamMesh.setMatrixAt(c.beamSlot, _bm);
       }
     }
@@ -3112,6 +3112,9 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     const beamMat = new THREE.MeshBasicMaterial({
       map: beamTex, transparent: true, depthWrite: false,
       blending: THREE.AdditiveBlending, toneMapped: false,
+      // pull the ground quad's depth toward the camera: tie-break against
+      // the 1.5 mm ribbon steps at grazing angles
+      polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
     });
     beamMesh = makeInstanced(beamGeom, beamMat, nLightCars + nBuses,
       'traffic-headlight-beams', true);
@@ -3673,7 +3676,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         _bm.makeRotationY(fyaw);
         _bm.scale(_bv.set(BEAM_W_BUS, 1, BEAM_LEN_BUS));
         _bm.setPosition(
-          fpx + Math.sin(fyaw) * busFront, fY + 0.14, -fpy + Math.cos(fyaw) * busFront);
+          fpx + Math.sin(fyaw) * busFront, fY + 0.03, -fpy + Math.cos(fyaw) * busFront);
         beamMesh.setMatrixAt(nLightCars + i, _bm);
       }
     }
@@ -3810,7 +3813,9 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         lampYs.push(topY - 0.35);
         lampZs.push(pp[1]);
         lampYaws.push(Math.atan2(dx * ss, -dy * ss));
-        lampGYs.push(roadY + 0.16);
+        // ground quad hugs the road ribbon (+0.03); only where a pavement
+        // strip stands on this road does it need to clear the strip top
+        lampGYs.push(roadY + (nr && paveWOf.has(nr.road) ? PAVE_H : 0) + 0.03);
       }
       // span wire: left pole top -> right pole top
       spanPos.push(poleL[0], topY, poleL[1], poleR[0], topY, poleR[1]);
@@ -3954,8 +3959,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         const pOff = (off > 0 ? 1.5 : -1.5) - off;
         lampPoolX.push(lx + dy * pOff);
         lampPoolZ.push(-ly + dx * pOff);
-        lampPoolY.push(ribbonY[ri] + 0.18);
-        lampPoolS.push(40 + rng() * 8);
+        lampPoolY.push(ribbonY[ri] + (paveWOf.has(ri) ? PAVE_H : 0) + 0.03);
+        lampPoolS.push(32 + rng() * 4);
         placed++;
       }
       if (placed) lampedRoads.add(ri);
@@ -4016,13 +4021,16 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     const mkPoolMat = (color = '#ffffff') => new THREE.MeshBasicMaterial({
       map: poolTex, transparent: true, depthWrite: false, color,
       blending: THREE.AdditiveBlending, toneMapped: false,
+      // pull the ground quad's depth toward the camera: tie-break against
+      // the 1.5 mm ribbon steps at grazing angles
+      polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
     });
 
     const px = [], py = [], pz = [], ps = [];
     // under the wire-corridor lamps
     for (let i = 0; i < lampXs.length; i++) {
       px.push(lampXs[i]); py.push(lampGYs[i]); pz.push(lampZs[i]);
-      ps.push(34 + rng() * 6);
+      ps.push(28 + rng() * 4);
     }
     // under the street lamp posts (shifted towards the road centre)
     for (let i = 0; i < lampPoolX.length; i++) {
@@ -4053,8 +4061,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       for (let s = 12 + rng() * 14; s < path.len - 8;
            s += 30 + (rng() - 0.5) * 8) {
         const seg = posAt(path, s, 0, _P);
-        fx.push(_P.x); fy.push(ribbonY[ri] + 0.17); fz.push(-_P.y);
-        fs.push(44 + rng() * 8);
+        fx.push(_P.x); fy.push(ribbonY[ri] + (paveWOf.has(ri) ? PAVE_H : 0) + 0.03); fz.push(-_P.y);
+        fs.push(32 + rng() * 4);
       }
     });
     if (fx.length) {
