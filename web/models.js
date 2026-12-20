@@ -470,11 +470,27 @@ function buildTransit(THREE, kind, lod) {
   const bodyCol = trol ? '#2e7d4f' : '#ffffff';
   const paint = [], trim = [];
 
+  // door openings: the window band and livery stripe are cut into segments
+  // around each door so the dark door frame reads as a real opening once the
+  // leaves slide apart (see the doors loop below)
+  const doorZ = [7.15, 0.35, -4.80];
+  const DOOR_HALF = 0.69;
+  const zSegs = (z0, z1) => {
+    const cuts = doorZ.map((z) => [z - DOOR_HALF, z + DOOR_HALF])
+      .filter((c) => c[0] > z0 && c[1] < z1).sort((a, b) => a[0] - b[0]);
+    const out = [];
+    let cur = z0;
+    for (const [c0, c1] of cuts) { if (c0 > cur) out.push([cur, c0]); cur = c1; }
+    if (z1 > cur) out.push([cur, z1]);
+    return out;
+  };
   const section = (z0, z1, withFront) => {
     const len = z1 - z0, cz = (z0 + z1) / 2;
     paint.push(partBox(THREE, W - 0.06, 1.65, len, 0, 1.875, cz, bodyCol));
     trim.push(partBox(THREE, W, 0.60, len, 0, 0.75, cz, '#31353b'));       // skirt
-    trim.push(partBox(THREE, W + 0.02, 0.70, len - 0.6, 0, 2.10, cz, '#232a33')); // window band
+    for (const [a, b] of zSegs(z0 + 0.3, z1 - 0.3)) {                      // window band
+      trim.push(partBox(THREE, W + 0.02, 0.70, b - a, 0, 2.10, (a + b) / 2, '#232a33'));
+    }
     trim.push(partBox(THREE, W - 0.10, 0.14, len - 0.2, 0, 2.77, cz, '#c9ced3')); // roof
   };
   section(-0.8, 9.0, true);
@@ -504,14 +520,32 @@ function buildTransit(THREE, kind, lod) {
   // underbelly
   trim.push(partBox(THREE, W - 0.30, 0.30, ART_LEN - 0.20, 0, 0.42, 0, '#191c20'));
 
-  // doors: dark frame + glass leaf + white divider, both sides
-  const doorZ = [7.15, 0.35, -4.80];
+  // doors: the dark frame stays in trim (it reads as the doorway once the
+  // leaves slide open); each door is TWO glass leaves that slide apart
+  // along the body. The leaves go into a separate `doors` geometry, each
+  // part tagged per-vertex with aSlide (+/-1 = slide direction when open);
+  // traffic.js instances it per vehicle and drives the opening with a
+  // per-instance aOpen attribute (see doorMat below).
+  const doors = [];
+  const tagSlide = (g, v) => {
+    const n = g.attributes.position.count;
+    const a = new Float32Array(n);
+    a.fill(v);
+    g.setAttribute('aSlide', new THREE.BufferAttribute(a, 1));
+    return g;
+  };
   for (const z of doorZ) {
     for (const sx of [1, -1]) {
       trim.push(partBox(THREE, 0.045, 1.90, 1.38, sx * (W / 2 + 0.005), 1.62, z, '#22262b'));
-      trim.push(partBox(THREE, 0.050, 1.74, 1.22, sx * (W / 2 + 0.02), 1.62, z, '#232a33'));
-      if (!lod) {
-        paint.push(partBox(THREE, 0.055, 1.78, 0.05, sx * (W / 2 + 0.02), 1.62, z, '#ffffff'));
+      for (const half of [1, -1]) {
+        doors.push(tagSlide(partBox(THREE, 0.050, 1.74, 0.60,
+          sx * (W / 2 + 0.02), 1.62, z + half * 0.31, '#39444e'), half));
+        if (!lod) {
+          // white edge seal on the meeting edge — the pair reads as the
+          // centre divider when the doors are closed
+          doors.push(tagSlide(partBox(THREE, 0.055, 1.78, 0.03,
+            sx * (W / 2 + 0.02), 1.62, z + half * 0.015, '#ffffff'), half));
+        }
       }
     }
   }
@@ -547,10 +581,13 @@ function buildTransit(THREE, kind, lod) {
     trim.push(partBox(THREE, 0.90, 0.06, 0.14, 0, 5.45, -4.55, '#8b9096'));
   }
 
-  // livery stripe (white; tint per instance) — follows both sections
+  // livery stripe (white; tint per instance) — follows both sections, cut
+  // around the door openings like the window band
   const stripe = mergeParts([
-    partBox(THREE, W + 0.06, 0.34, 9.70, 0, 1.30, 4.10, '#ffffff'),
-    partBox(THREE, W + 0.06, 0.34, 6.90, 0, 1.30, -5.50, '#ffffff'),
+    ...zSegs(-0.75, 8.95).map(([a, b]) =>
+      partBox(THREE, W + 0.06, 0.34, b - a, 0, 1.30, (a + b) / 2, '#ffffff')),
+    ...zSegs(-8.95, -2.05).map(([a, b]) =>
+      partBox(THREE, W + 0.06, 0.34, b - a, 0, 1.30, (a + b) / 2, '#ffffff')),
   ]);
 
   // night-light anchors
@@ -572,6 +609,7 @@ function buildTransit(THREE, kind, lod) {
     lodTrim: lodV ? lodV.trim : null,
     stripe,
     head, tail,
+    doors: mergeParts(doors),
     dims: { len: ART_LEN, wid: W, hei: 2.9 },
   };
 }
@@ -837,6 +875,19 @@ export function createModels(THREE) {
   const busMat = track(new THREE.MeshStandardMaterial({
     vertexColors: true, roughness: 0.5, metalness: 0.15, envMapIntensity: 0.7,
   }));
+  // bus doors: busMat look + slide-open injection. Per-vertex aSlide (leaf
+  // direction, baked by buildTransit) + per-INSTANCE aOpen (0..1, driven by
+  // traffic.js): each leaf slides along the body z by aSlide * aOpen * 0.68.
+  const doorMat = track(new THREE.MeshStandardMaterial({
+    vertexColors: true, roughness: 0.5, metalness: 0.15, envMapIntensity: 0.7,
+  }));
+  doorMat.onBeforeCompile = (shader) => {
+    shader.vertexShader = 'attribute float aSlide;\nattribute float aOpen;\n' +
+      shader.vertexShader.replace('#include <begin_vertex>',
+        '#include <begin_vertex>\n' +
+        'transformed.z += aSlide * aOpen * 0.68;\n');
+  };
+  doorMat.customProgramCacheKey = () => 'paj-bus-doors-v1';
   const lampHead = track(new THREE.MeshBasicMaterial({ color: '#ffe9b8', toneMapped: false }));
   const lampTail = track(new THREE.MeshBasicMaterial({ color: '#ff5030', toneMapped: false }));
 
@@ -902,6 +953,7 @@ export function createModels(THREE) {
     if (!transitCache.has(kind)) {
       const v = buildTransit(THREE, kind, false);
       v.material = busMat;
+      v.doorMaterial = doorMat;
       v.display = routeDisplay('86');
       transitCache.set(kind, v);
     }

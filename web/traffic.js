@@ -2838,6 +2838,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           holds: new Int32Array(r.stops.length),
           holdT: new Float64Array(r.stops.length).fill(-99),
           doors: [[0, 0], [0, 0]], // scene-coord door positions, per frame
+          doorOpen: 0,   // 24: 0..1 slide-open amount (eased toward the hold state)
           lastPose: { x: 0, y: 0, yaw: 0 },
           color: r.mode === 'tram'
             ? models.colors.tram[(rng() * models.colors.tram.length) | 0]
@@ -2900,7 +2901,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   // crossing the plane are clipped (Sutherland-Hodgman) and re-fanned.
   const BUS_SPLIT_Z = -2.0;
   function splitGeomZ(geom, zCut) {
-    const names = ['position', 'normal', 'uv', 'color']
+    const names = ['position', 'normal', 'uv', 'color', 'aSlide']
       .filter((nm) => geom.attributes[nm]);
     const acc = [names.map(() => []), names.map(() => [])]; // [front, rear]
     const pa = geom.attributes.position.array;
@@ -2972,11 +2973,13 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     paint: splitGeomZ(trolMod.paint, BUS_SPLIT_Z),
     trim: splitGeomZ(trolMod.trim, BUS_SPLIT_Z),
     stripe: splitGeomZ(trolMod.stripe, BUS_SPLIT_Z),
+    doors: splitGeomZ(trolMod.doors, BUS_SPLIT_Z),
   };
   const tramSplit = {
     paint: splitGeomZ(tramMod.paint, BUS_SPLIT_Z),
     trim: splitGeomZ(tramMod.trim, BUS_SPLIT_Z),
     stripe: splitGeomZ(tramMod.stripe, BUS_SPLIT_Z),
+    doors: splitGeomZ(tramMod.doors, BUS_SPLIT_Z),
   };
   // Front meshes use the split FRONT halves only; the rear halves are drawn
   // separately (below) with trailer kinematics. Using the unsplit geometry
@@ -3007,6 +3010,30 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     'traffic-trams-trims-rear', true);
   const tramStripeR = mkBusMesh(tramSplit.stripe.rear, tramMod.material, nTram,
     'traffic-trams-stripes-rear', true);
+  // 24: doors — ONE instance per vehicle (all of its leaves live in the
+  // geometry, tagged aSlide; the shader slides them apart by the per-
+  // instance aOpen, 0..1). Front-section leaves ride the front matrix,
+  // rear-section leaves the trailer matrix. models.js bakes the leaves at
+  // their CLOSED positions; aOpen = 0 reproduces the old static look.
+  const mkDoorMesh = (geom, mat, count, name) => {
+    if (!geom) return null;
+    const mesh = mkBusMesh(geom, mat, count, name, true);
+    const aOpen = new THREE.InstancedBufferAttribute(
+      new Float32Array(Math.max(count, 1)), 1);
+    aOpen.setUsage(THREE.DynamicDrawUsage);
+    geom.setAttribute('aOpen', aOpen);
+    return mesh;
+  };
+  const trolDoorF = mkDoorMesh(trolSplit.doors.front, trolMod.doorMaterial,
+    nTrol, 'traffic-trolleybus-doors');
+  const trolDoorR = mkDoorMesh(trolSplit.doors.rear, trolMod.doorMaterial,
+    nTrol, 'traffic-trolleybus-doors-rear');
+  const tramDoorF = mkDoorMesh(tramSplit.doors.front, tramMod.doorMaterial,
+    nTram, 'traffic-trams-doors');
+  const tramDoorR = mkDoorMesh(tramSplit.doors.rear, tramMod.doorMaterial,
+    nTram, 'traffic-trams-doors-rear');
+  const doorMeshes = [trolDoorF, trolDoorR, tramDoorF, tramDoorR]
+    .filter(Boolean);
   // Route displays: one instanced plane per (mode, ref) showing that route's
   // OWN number (models.routeDisplay caches geometry + material per text).
   // Trams get one too: the display plane (y 2.60, z 9.06) fits the 18 m body.
@@ -3025,6 +3052,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         b.stripeMesh = tramStripe; b.mi = mi++;
         b.rearMesh = tramPaintR; b.rearTrimMesh = tramTrimR;
         b.rearStripeMesh = tramStripeR;
+        b.doorMesh = tramDoorF; b.doorMeshR = tramDoorR;
         _col.set(b.color);
         tramStripe.setColorAt(b.mi, _col);
         tramStripeR.setColorAt(b.mi, _col);
@@ -3035,6 +3063,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         b.stripeMesh = trolStripe; b.mi = ti++;
         b.rearMesh = trolPaintR; b.rearTrimMesh = trolTrimR;
         b.rearStripeMesh = trolStripeR;
+        b.doorMesh = trolDoorF; b.doorMeshR = trolDoorR;
       }
       const key = b.route.mode + ':' + b.route.ref;
       let d = displayMeshes.get(key);
@@ -3603,12 +3632,29 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       const rcx = tr.ax + TR_AXLE * Math.sin(tr.th);
       const rcy = tr.ay - TR_AXLE * Math.cos(tr.th);
 
+      // 24: doors slide open while the vehicle holds at a stop (avatarHold
+      // freezes dwell > 0, so boarding/alighting keeps them open too) and
+      // closed once it pulls away. ~0.7 s full travel.
+      const dTarget = (b.dwell > 0 && b.stopIdx != null) ? 1 : 0;
+      if (b.doorOpen !== dTarget) {
+        const rstep = dt * 1.4;
+        b.doorOpen = dTarget > b.doorOpen
+          ? Math.min(dTarget, b.doorOpen + rstep)
+          : Math.max(dTarget, b.doorOpen - rstep);
+      }
+
       // ---- matrices: front body + display + headlight/beam, then the rear
       // (trailer) body + taillight on its own heading
       _m.makeRotationY(fyaw);
       _m.setPosition(fpx, fY, -fpy);
       b.mesh.setMatrixAt(b.mi, _m);
       b.trimMesh.setMatrixAt(b.mi, _m);
+      // 24: front doors ride the front-section matrix; the slide itself is
+      // the shader's aOpen term (per-instance attribute, written below)
+      if (b.doorMesh) {
+        b.doorMesh.setMatrixAt(b.mi, _m);
+        b.doorMesh.geometry.getAttribute('aOpen').setX(b.mi, b.doorOpen);
+      }
       // stripe + display follow the body (display shows the route's own ref)
       if (b.stripeMesh) b.stripeMesh.setMatrixAt(b.mi, _m);
       if (b.displayMesh) b.displayMesh.setMatrixAt(b.displayI, _m);
@@ -3618,6 +3664,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       if (b.rearMesh) b.rearMesh.setMatrixAt(b.mi, _m2);
       if (b.rearTrimMesh) b.rearTrimMesh.setMatrixAt(b.mi, _m2);
       if (b.rearStripeMesh) b.rearStripeMesh.setMatrixAt(b.mi, _m2);
+      if (b.doorMeshR) {
+        b.doorMeshR.setMatrixAt(b.mi, _m2);
+        b.doorMeshR.geometry.getAttribute('aOpen').setX(b.mi, b.doorOpen);
+      }
       if (busTailMesh) busTailMesh.setMatrixAt(i, _m2);
       if (beamMesh) {
         _bm.makeRotationY(fyaw);
@@ -3645,6 +3695,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     if (busHeadMesh) busHeadMesh.instanceMatrix.needsUpdate = true;
     if (busTailMesh) busTailMesh.instanceMatrix.needsUpdate = true;
     if (beamMesh) beamMesh.instanceMatrix.needsUpdate = true;
+    for (const dm of doorMeshes) {
+      dm.instanceMatrix.needsUpdate = true;
+      dm.geometry.getAttribute('aOpen').needsUpdate = true;
+    }
   }
 
   // --- overhead wires: thin smooth lines + support poles + span arms
@@ -4849,6 +4903,24 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         nextStopName: next && next.name ? next.name : '',
         nextStopS: next ? next.s : null,
         dwell: b.dwell,
+        doorOpen: b.doorOpen, // 24: 0..1 slide-open amount
+      };
+    },
+    // 24: door pick helper for click-to-board (walk.js). The door meshes are
+    // InstancedMeshes (one instance per vehicle), so a raycast hit gives
+    // { object, instanceId }; vehicleOf maps that back to the internal bus
+    // object (feed it to vehicleInfo), or null when the hit is not a door.
+    doorPick() {
+      return {
+        meshes: doorMeshes,
+        vehicleOf(object, instanceId) {
+          for (let i = 0; i < nBuses; i++) {
+            const b = buses[i];
+            if ((b.doorMesh === object || b.doorMeshR === object) &&
+                b.mi === instanceId) return b;
+          }
+          return null;
+        },
       };
     },
     // 22c: holds per stop index per route since init (the 300 s check runs
