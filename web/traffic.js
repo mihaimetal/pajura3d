@@ -3698,6 +3698,12 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     for (const dm of doorMeshes) {
       dm.instanceMatrix.needsUpdate = true;
       dm.geometry.getAttribute('aOpen').needsUpdate = true;
+      // 25: the instances move every frame, so the bounding sphere that
+      // InstancedMesh.raycast caches for its early-out goes stale and starts
+      // rejecting rays toward vehicles that drifted outside it (doors then
+      // look unclickable). Drop it; three.js recomputes it lazily on the
+      // next raycast (a handful of instances — cheap).
+      dm.boundingSphere = null;
     }
   }
 

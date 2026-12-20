@@ -520,10 +520,11 @@ function buildTransit(THREE, kind, lod) {
   // underbelly
   trim.push(partBox(THREE, W - 0.30, 0.30, ART_LEN - 0.20, 0, 0.42, 0, '#191c20'));
 
-  // doors: the dark frame stays in trim (it reads as the doorway once the
-  // leaves slide open); each door is TWO glass leaves that slide apart
-  // along the body. The leaves go into a separate `doors` geometry, each
-  // part tagged per-vertex with aSlide (+/-1 = slide direction when open);
+  // doors: the dark frame reads as the doorway once the leaves slide open —
+  // it lives in the `doors` geometry too (tagged aSlide 0 so it never
+  // slides) so a click on the open doorway hits it; each door is TWO glass
+  // leaves that slide apart along the body. Every part is tagged
+  // per-vertex with aSlide (+/-1 = slide direction, 0 = static frame);
   // traffic.js instances it per vehicle and drives the opening with a
   // per-instance aOpen attribute (see doorMat below).
   const doors = [];
@@ -536,7 +537,8 @@ function buildTransit(THREE, kind, lod) {
   };
   for (const z of doorZ) {
     for (const sx of [1, -1]) {
-      trim.push(partBox(THREE, 0.045, 1.90, 1.38, sx * (W / 2 + 0.005), 1.62, z, '#22262b'));
+      doors.push(tagSlide(partBox(THREE, 0.045, 1.90, 1.38,
+        sx * (W / 2 + 0.005), 1.62, z, '#22262b'), 0));
       for (const half of [1, -1]) {
         doors.push(tagSlide(partBox(THREE, 0.050, 1.74, 0.60,
           sx * (W / 2 + 0.02), 1.62, z + half * 0.31, '#39444e'), half));

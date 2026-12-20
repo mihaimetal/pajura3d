@@ -335,10 +335,11 @@ export function createWalkMode(opts) {
   // ride: null, or { phase: 'board'|'ride'|'alight', vehicle, doorIdx,
   //   tx, tz (alight target, world), lastDoor: [wx, wz] (last known door
   //   world position — the safe place to drop the avatar if the bus dies) }
-  // boardHit: { vehicle, doorIdx } while the prompt offers boarding.
+  // boardHit: { vehicle, doorIdx } while a held bus with an open door is
+  // within reach (25: drives the E shortcut + hover cursor, not a button).
   let ride = null;
   let boardHit = null;
-  let promptMode = null;   // null | 'board' | 'alight' — what the prompt does
+  let promptMode = null;   // null | 'alight' — what the prompt does
   let promptVisible = false;
 
   // ---------------------------------------------------- input: keyboard
@@ -349,10 +350,14 @@ export function createWalkMode(opts) {
   }
   function onKeyDown(e) {
     if (!active || typingTarget(e.target)) return;
-    // 22f: E boards / alights while the prompt is visible (never a move key);
-    // e.repeat keeps a held E from re-boarding the instant the alight ends
+    // 22f: E alights while the "Coboară" prompt is visible; 25: E also boards
+    // within reach of an open door (the board button is gone — clicking the
+    // doors boards); never a move key; e.repeat keeps a held E from
+    // re-triggering the instant the alight ends
     if (e.code === 'KeyE') {
-      if (!e.repeat && promptVisible) { e.preventDefault(); onPromptClick(); }
+      if (e.repeat) return;
+      if (promptVisible) { e.preventDefault(); onPromptClick(); }
+      else if (!ride && boardHit) { e.preventDefault(); startBoarding(); }
       return;
     }
     if (PREVENT.has(e.code)) e.preventDefault();
@@ -362,23 +367,34 @@ export function createWalkMode(opts) {
 
   // ---------------------------------------------------- input: orbit + wheel
   let dragId = null, dragX = 0, dragY = 0;
+  let downX = 0, downY = 0, downT = 0;
   function onPointerDown(e) {
     if (!active || dragId !== null || !e.isPrimary) return;
     dragId = e.pointerId;
-    dragX = e.clientX; dragY = e.clientY;
+    dragX = downX = e.clientX; dragY = downY = e.clientY;
+    downT = performance.now();
     try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* headless */ }
   }
   function onPointerMove(e) {
-    if (dragId === null || e.pointerId !== dragId) return;
-    orbitYaw -= (e.clientX - dragX) * 0.0045;
-    pitch += (e.clientY - dragY) * 0.0035;
-    if (pitch < -0.22) pitch = -0.22; else if (pitch > 1.05) pitch = 1.05;
-    dragX = e.clientX; dragY = e.clientY;
+    if (dragId !== null && e.pointerId === dragId) {
+      orbitYaw -= (e.clientX - dragX) * 0.0045;
+      pitch += (e.clientY - dragY) * 0.0035;
+      if (pitch < -0.22) pitch = -0.22; else if (pitch > 1.05) pitch = 1.05;
+      dragX = e.clientX; dragY = e.clientY;
+      return;
+    }
+    if (dragId === null) updateHoverCursor(e);
   }
   function onPointerEnd(e) {
     if (dragId === null || e.pointerId !== dragId) return;
     try { canvas.releasePointerCapture(e.pointerId); } catch (err) { /* headless */ }
     dragId = null;
+    // 25: a press+release that barely moved and stayed short is a click —
+    // board by clicking the open doors under the pointer (a canceled
+    // pointer is the browser taking the gesture back, not a click)
+    if (e.type === 'pointerup' &&
+        Math.hypot(e.clientX - downX, e.clientY - downY) < 6 &&
+        performance.now() - downT < 700) tryBoardClick(e.clientX, e.clientY);
   }
   function onWheel(e) {
     dist *= Math.exp(e.deltaY * 0.001);
@@ -477,8 +493,9 @@ export function createWalkMode(opts) {
   }
   function onPromptClick() {
     if (!active) return;
-    if (promptMode === 'board') startBoarding();
-    else if (promptMode === 'alight') startAlighting();
+    // 25: the button only exists for alighting now — boarding is a click on
+    // the open doors (or E within reach)
+    if (promptMode === 'alight') startAlighting();
   }
 
   // listener wiring (handlers act only while active)
@@ -515,11 +532,19 @@ export function createWalkMode(opts) {
     return false;
   }
 
-  // each frame while walking (not riding): offer boarding when a bus is
-  // held at a stop within 6 m and one of its doors is within 6 m
-  function updateBoardPrompt() {
-    if (!traffic || !traffic.vehicleAtStop) {
-      boardHit = null; promptMode = null; hidePrompt(); return;
+  // ---------------------------------------------------- 25: click-to-board
+  const BOARD_REACH = 4; // m from the avatar to a door it may board through
+  const boardRay = new THREE.Raycaster();
+  const boardNdc = new THREE.Vector2();
+  let hoverT = 0;
+
+  // each frame while walking (not riding): remember a boardable hold — a bus
+  // held at a stop near the avatar whose nearest door is within reach and
+  // OPEN — for the E shortcut and the hover cursor. 25: no prompt button for
+  // boarding; the doors themselves are the affordance.
+  function updateBoardHit() {
+    if (!traffic || !traffic.vehicleAtStop || !traffic.vehicleInfo) {
+      boardHit = null; return;
     }
     const hit = traffic.vehicleAtStop([x, -z], 6); // scene y = -world z
     let bestDoor = -1, bestD = Infinity;
@@ -529,15 +554,51 @@ export function createWalkMode(opts) {
         if (d < bestD) { bestD = d; bestDoor = di; }
       }
     }
-    if (hit && bestDoor >= 0 && bestD <= 6) {
-      boardHit = { vehicle: hit.vehicle, doorIdx: bestDoor };
-      promptMode = 'board';
-      showPrompt('Urcă în ' + hit.routeRef);
-    } else {
-      boardHit = null;
-      promptMode = null;
-      hidePrompt();
+    boardHit = hit && bestDoor >= 0 && bestD <= BOARD_REACH &&
+      traffic.vehicleInfo(hit.vehicle).doorOpen > 0.5 ?
+      { vehicle: hit.vehicle, doorIdx: bestDoor } : null;
+  }
+
+  // raycast a canvas point against the door meshes (traffic.doorPick);
+  // returns { vehicle, doorIdx } for an open, held, in-reach door or null
+  function boardableAt(cx, cy) {
+    if (!active || ride || !camera || !traffic || !traffic.doorPick) return null;
+    const rect = canvas.getBoundingClientRect();
+    boardNdc.set(((cx - rect.left) / rect.width) * 2 - 1,
+      -((cy - rect.top) / rect.height) * 2 + 1);
+    boardRay.setFromCamera(boardNdc, camera);
+    const pick = traffic.doorPick();
+    const hits = boardRay.intersectObjects(pick.meshes, false);
+    for (const h of hits) {
+      const v = pick.vehicleOf(h.object, h.instanceId);
+      if (!v) continue;
+      const info = traffic.vehicleInfo(v);
+      if (!info || !info.holding || info.doorOpen <= 0.5) continue;
+      // door index = the centreline door point nearest the hit point
+      let bi = -1, bd = Infinity;
+      for (let di = 0; di < info.doors.length; di++) {
+        const d = Math.hypot(info.doors[di][0] - h.point.x,
+          -info.doors[di][1] - h.point.z);
+        if (d < bd) { bd = d; bi = di; }
+      }
+      const dw = info.doors[bi];
+      if (Math.hypot(dw[0] - x, -dw[1] - z) > BOARD_REACH) continue;
+      return { vehicle: v, doorIdx: bi };
     }
+    return null;
+  }
+  function tryBoardClick(cx, cy) {
+    const b = boardableAt(cx, cy);
+    if (!b) return;
+    boardHit = b;
+    startBoarding();
+  }
+  function updateHoverCursor(e) {
+    if (!camera || ride) return;
+    const now = performance.now();
+    if (now - hoverT < 90) return;
+    hoverT = now;
+    canvas.style.cursor = boardableAt(e.clientX, e.clientY) ? 'pointer' : '';
   }
 
   function startBoarding() {
@@ -668,7 +729,9 @@ export function createWalkMode(opts) {
       x = ride.tx; z = ride.tz;
       v.avatarHold = false;
       ride = null; // back to normal walk mode
-      orbitYaw = yaw + Math.PI; // camera behind the avatar
+      // camera stays on the pavement side, facing the avatar with the bus
+      // behind (yaw+PI would put it INSIDE the held vehicle)
+      orbitYaw = yaw;
       hidePrompt();
       promptMode = null;
     } else {
@@ -727,8 +790,8 @@ export function createWalkMode(opts) {
         avatarSpeed = 0; avatarMoving = false;
         animMove = 0; // keep the last frequency
       }
-      // 22f: offer boarding when a trolleybus is held at a stop nearby
-      updateBoardPrompt();
+      // 22f/25: track a boardable hold (open door within reach) for E + cursor
+      updateBoardHit();
     }
     const phase = ride ? ride.phase : null;
     if (phase !== 'ride') {
@@ -802,6 +865,7 @@ export function createWalkMode(opts) {
       ride = null;
     }
     if (!on) { boardHit = null; promptMode = null; }
+    if (canvas) canvas.style.cursor = '';
     hidePrompt();
     hidePanel();
     root.visible = on;
@@ -839,6 +903,49 @@ export function createWalkMode(opts) {
 
   // 22f: read-only ride diagnostics for the headless probes (no gameplay
   // meaning) — phase, live vehicle info and the avatar hold state.
+  // 25: probe hook — what would a click at (cx, cy) board? null or summary;
+  // verbose adds the raw raycast hits for diagnostics
+  function debugBoardable(cx, cy, verbose) {
+    if (verbose && active && camera && traffic && traffic.doorPick) {
+      const rect = canvas.getBoundingClientRect();
+      boardNdc.set(((cx - rect.left) / rect.width) * 2 - 1,
+        -((cy - rect.top) / rect.height) * 2 + 1);
+      boardRay.setFromCamera(boardNdc, camera);
+      const pick = traffic.doorPick();
+      const hits = boardRay.intersectObjects(pick.meshes, false);
+      const out = {
+        ap: [Math.round(x), Math.round(z)],
+        cam: [Math.round(camera.position.x * 10) / 10,
+          Math.round(camera.position.z * 10) / 10],
+        hits: hits.slice(0, 3).map((h) => {
+          const v = pick.vehicleOf(h.object, h.instanceId);
+          const info = v && traffic.vehicleInfo(v);
+          let bi = -1, bd = Infinity;
+          if (info) for (let di = 0; di < info.doors.length; di++) {
+            const d = Math.hypot(info.doors[di][0] - h.point.x,
+              -info.doors[di][1] - h.point.z);
+            if (d < bd) { bd = d; bi = di; }
+          }
+          const dw = info && bi >= 0 ? info.doors[bi] : null;
+          return {
+            mesh: h.object.name || '?', inst: h.instanceId,
+            pt: [Math.round(h.point.x), Math.round(h.point.z)],
+            v: !!v, holding: info ? info.holding : null,
+            open: info ? info.doorOpen : null,
+            bi, reach: dw ? +Math.hypot(dw[0] - x, -dw[1] - z).toFixed(1) : null,
+            mid: info ? [(info.doors[0][0] + info.doors[1][0]) / 2,
+              -(info.doors[0][1] + info.doors[1][1]) / 2] : null,
+          };
+        }),
+      };
+      return out;
+    }
+    const b = boardableAt(cx, cy);
+    if (!b || !traffic || !traffic.vehicleInfo) return b ? 'no-info' : null;
+    const info = traffic.vehicleInfo(b.vehicle);
+    return { doorIdx: b.doorIdx, open: info.doorOpen, holding: info.holding };
+  }
+
   function debugRide() {
     if (!ride) return null;
     const info = traffic && traffic.vehicleInfo
@@ -850,6 +957,7 @@ export function createWalkMode(opts) {
       nextStopName: info ? info.nextStopName : null,
       busPos: info ? info.pos : null,
       holding: info ? info.holding : null,
+      doorOpen: info ? info.doorOpen : null, // 24: for probes/tests
       avatarHold: !!(ride.vehicle && ride.vehicle.avatarHold),
       avatarVisible: root.visible,
       pos: { x, y, z },
@@ -874,6 +982,6 @@ export function createWalkMode(opts) {
 
   return {
     setActive, update, getAvatarPos, getMotion, getYaw, setOrbitYaw, facePoint, stepDebug,
-    debugRide, dispose,
+    debugRide, debugBoardable, dispose,
   };
 }
