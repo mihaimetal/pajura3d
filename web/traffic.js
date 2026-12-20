@@ -3106,15 +3106,20 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   const BUS_TURN_V = 3.5;    // m/s along the U-turn arc
   const BUS_SETTLE_D = 10;   // m over which the settle blend converges
 
-  // Articulated rear section (trailer kinematics): the rear axle chases the
-  // hitch point TR_HITCH m behind the front body centre (the bellows joint);
-  // the rear heading relaxes toward the front heading at v / 3.9 rad/s, so
-  // the tail cuts corners instead of tracking the path rigidly.
+  // Articulated rear section (trailer kinematics): the rear heading
+  // relaxes toward the front heading at v / 3.9 rad/s, so the tail cuts
+  // corners instead of tracking the path rigidly. The rear axle is NOT
+  // free-integrated: it is derived from the hitch point every frame, so
+  // |axle - hitch| stays TR_HITCH_TO_AXLE by construction and the bellows
+  // joint can never detach, whatever the turn radius, dt spikes, or
+  // settle/swing blending do to the front pose. (Free-integrating the
+  // axle at the front speed along the rear heading let the hitch
+  // distance collapse on turns — 3.9 m -> ~1.4 m after one fillet —
+  // permanently displacing the rear section.)
   const TR_HITCH = 2.0;          // m behind the front centre (joint z = -2.0)
   const TR_AXLE = 5.9;           // m: rear body centre to trailer axle (z=-5.9)
   const TR_HITCH_TO_AXLE = 3.9;  // m: hitch to trailer axle
   const TR_MAX_DTH = 0.06;       // rad per step: keeps the rear inside budget
-  const TR_RESEAT_D = 2.0;       // m: |axle-hitch| error before re-seating
 
   function startBusSwing(b, flag) {
     const r = b.route;
@@ -3471,26 +3476,29 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       }
       if (heldNow) assignBoard(b, b.stopIdx);
 
-      // ---- articulated rear section: trailer kinematics. The rear axle
-      // chases the hitch point TR_HITCH behind the front centre; its heading
-      // relaxes toward the front heading at vF/3.9 rad/s (clamped), so the
-      // tail cuts corners instead of tracking the path rigidly. Frozen at a
-      // standstill (dwell); seated rigidly behind the front on the first
-      // frame after spawn.
+      // ---- articulated rear section: trailer kinematics. The rear
+      // heading relaxes toward the front heading at vF/3.9 rad/s (clamped),
+      // so the tail cuts corners instead of tracking the path rigidly.
+      // The axle is then derived from the hitch (TR_HITCH behind the front
+      // centre) along the rear heading, so the bellows joint — the rear
+      // mesh's z=-2.0 face — lands exactly on the front mesh's joint for
+      // any heading difference. Frozen at a standstill (dwell): the
+      // heading only relaxes while moving, but the axle still follows the
+      // hitch, so a hold-point snap cannot leave the tail behind.
       const tr = b.tr;
       if (!tr.init) {
         tr.th = fyaw;
-        tr.ax = fpx - TR_AXLE * Math.sin(fyaw);
-        tr.ay = fpy + TR_AXLE * Math.cos(fyaw);
         tr.init = true;
       } else if (vF > 1e-6 && dt > 0) {
         let dth = (vF * dt / TR_HITCH_TO_AXLE) * Math.sin(fyaw - tr.th);
         if (dth > TR_MAX_DTH) dth = TR_MAX_DTH;
         else if (dth < -TR_MAX_DTH) dth = -TR_MAX_DTH;
         tr.th += dth;
-        tr.ax += vF * dt * Math.sin(tr.th);
-        tr.ay -= vF * dt * Math.cos(tr.th);
       }
+      const hpx = fpx - TR_HITCH * Math.sin(fyaw);
+      const hpy = fpy + TR_HITCH * Math.cos(fyaw);
+      tr.ax = hpx - TR_HITCH_TO_AXLE * Math.sin(tr.th);
+      tr.ay = hpy + TR_HITCH_TO_AXLE * Math.cos(tr.th);
       const rcx = tr.ax + TR_AXLE * Math.sin(tr.th);
       const rcy = tr.ay - TR_AXLE * Math.cos(tr.th);
 
