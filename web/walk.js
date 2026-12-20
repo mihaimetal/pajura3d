@@ -140,13 +140,14 @@ export function createWalkMode(opts) {
   const paveRoads = roads.filter((r) => r.pave);
 
   // --------------------------------------------- ground: areas + boundary
-  // app.js addAreas draws area i at 0.05 + i * 0.002; invalid rings still
-  // consume an index, so the index math uses the array position.
+  // app.js addAreas draws area i at 0.05 + i * 0.00025 (compressed band,
+  // >= ~0.25 m below the first street); invalid rings still consume an
+  // index, so the index math uses the array position.
   const areas = [];
   (sceneData.areas || []).forEach((a, i) => {
     if (!a || !Array.isArray(a.ring) || a.ring.length < 3) return;
     const ring = a.ring.map((p) => [p[0], -p[1]]);
-    areas.push({ ring, y: 0.05 + i * 0.002, ...bboxOf(ring) });
+    areas.push({ ring, y: 0.05 + i * 0.00025, ...bboxOf(ring) });
   });
   const boundary = Array.isArray(sceneData.boundary) && sceneData.boundary.length >= 3
     ? sceneData.boundary.map((p) => [p[0], -p[1]]) : null;

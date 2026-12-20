@@ -433,20 +433,22 @@ export function createSurfaces(THREE, opts = {}) {
       night: lam(null, { vertexColors: true, side: THREE.DoubleSide, color: NIGHT_TINT.rail }),
     },
     areaGrass: {
-      day: lam(grassFieldTex, { vertexColors: true, side: THREE.DoubleSide }),
-      night: lam(grassFieldTex, { vertexColors: true, side: THREE.DoubleSide, color: NIGHT_TINT.grass }),
+      // polygonOffset (tie-breaker only; areas also sit >= 0.25 m below
+      // streets): flat area ribbons never win a depth tie against a road
+      day: lam(grassFieldTex, { vertexColors: true, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 }),
+      night: lam(grassFieldTex, { color: NIGHT_TINT.grass, vertexColors: true, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 }),
     },
     areaParking: {
-      day: std(parkingTex, 0.9, { vertexColors: true, side: THREE.DoubleSide }),
-      night: std(parkingTex, 0.9, { vertexColors: true, side: THREE.DoubleSide, color: NIGHT_TINT.road }),
+      day: std(parkingTex, 0.9, { vertexColors: true, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 }),
+      night: std(parkingTex, 0.9, { color: NIGHT_TINT.road, vertexColors: true, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 }),
     },
     areaConcrete: {
-      day: lam(concreteTex, { vertexColors: true, side: THREE.DoubleSide }),
-      night: lam(concreteTex, { vertexColors: true, side: THREE.DoubleSide, color: NIGHT_TINT.concrete }),
+      day: lam(concreteTex, { vertexColors: true, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 }),
+      night: lam(concreteTex, { color: NIGHT_TINT.concrete, vertexColors: true, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 }),
     },
     areaWater: {
-      day: lam(null, { color: '#6fa3c7', side: THREE.DoubleSide }),
-      night: lam(null, { color: NIGHT_TINT.water, side: THREE.DoubleSide }),
+      day: lam(null, { color: '#6fa3c7', side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 }),
+      night: lam(null, { color: NIGHT_TINT.water, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 }),
     },
     stopPad: {
       day: std(stopPadTex, 0.88, { side: THREE.DoubleSide }),

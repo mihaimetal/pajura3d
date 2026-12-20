@@ -803,7 +803,11 @@ function addAreas() {
     const g = new THREE.ShapeGeometry(ringShape(a.ring));
     g.deleteAttribute('uv');
     g.rotateX(-Math.PI / 2);
-    g.translate(0, 0.05 + i * 0.002, 0);
+    // Whole band stays >= ~0.25 m below ROAD_BASE_Y (0.35): with the old
+    // 0.002 m step the last area sat only 6 cm under the first street and
+    // grass won depth ties against the asphalt. Order is preserved (biggest
+    // areas first = lowest), so smaller detailed areas still sit on top.
+    g.translate(0, 0.05 + i * 0.00025, 0);
     // uv plan metric (metri); tile-ul e în repeat-ul texturii pe familie
     const pos = g.attributes.position;
     const uv = new Float32Array(pos.count * 2);

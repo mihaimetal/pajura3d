@@ -783,7 +783,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   const lotSpots = [];
   {
     // keep the original data.areas index so the cars can stand on the area's
-    // actual ribbon Y (0.05 + idx * 0.002)
+    // actual ribbon Y (0.05 + idx * 0.00025)
     const lotAreas = (data.areas || [])
       .map((a, i) => ({ a, i }))
       .filter((e) => e.a && e.a.cat === 'parking' &&
@@ -1693,10 +1693,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   // Surface Y under a scene point (x, y) for anything standing on the ground:
   // the pavement strip top of a paved road (strips sit above every area
   // ring), else the containing area's ribbon Y (app.js addAreas draws area i
-  // at 0.05 + i * 0.002; skipped/invalid rings still consume an index), else
+  // at 0.05 + i * 0.00025; skipped/invalid rings still consume an index), else
   // the ground plane. No more constant elevations.
   const GROUND_Y = -0.05; // app.js ground plane
-  const areaYOf = (idx) => 0.05 + idx * 0.002;
+  const areaYOf = (idx) => 0.05 + idx * 0.00025;
   const paveWOf = new Map(); // roadIdx -> pavement strip width (ep.w)
   for (const ep of pavementRoads) paveWOf.set(ep.roadIdx, ep.w);
   function surfaceYAt(x, y) {
@@ -4122,11 +4122,14 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   // -------------------------------------------------------------- trees
 
   // Trees are placed here and rendered through vegetation.js (below): rows
-  // along residential / tertiary / secondary streets (on the pavement, every
-  // ~9-13 m, skipped near crossings and stops), scatter in `park` and `wood`
-  // areas (denser in wood), the individual OSM trees from the extract, and a
-  // seeded scatter in the open courtyards between blocks of flats. Hedges
-  // line a few pavement edges next to the greens.
+  // along residential / tertiary / secondary streets (on the grass verge
+  // OUTSIDE the pavement strip, never in the sidewalk, every ~9-13 m,
+  // skipped near crossings, stops and buildings), scatter in `park` and
+  // `wood` areas (denser in wood), the individual OSM trees from the
+  // extract, and a seeded scatter in the open courtyards between blocks
+  // of flats. Every source keeps trunks off carriageways and clear of
+  // building footprints. Hedges line a few pavement edges next to the
+  // greens.
   const treeXs = [], treeYs = [], treeZs = [], treeRot = [], treeScale = [], treeSp = [];
   const treeOwn = []; // road index each tree belongs to (-1: park/wood scatter)
   let nTrees = 0;
@@ -4150,74 +4153,6 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     return false;
   }
 
-  // rows on the pavement of residential / tertiary / secondary streets
-  for (const tr of treeRoads) {
-    if (nTrees >= TREE_CAP) break;
-    for (const sideSign of [1, -1]) {
-      let s = 6 + rng() * 6;
-      let placedSide = 0;
-      while (s < tr.path.len - 6 && placedSide < 50 && nTrees < TREE_CAP) {
-        s += 9 + rng() * 4; // 9-13 m pitch
-        if (rng() < 0.18) continue; // occasional gap in the row
-        const seg = posAt(tr.path, s, 0, _P);
-        const cx = _P.x, cy = _P.y;
-        const dx = tr.path.segDX[seg], dy = tr.path.segDY[seg];
-        const off = tr.w / 2 + 1.9; // on the pavement strip
-        const tx = cx + dy * sideSign * off;
-        const ty = cy - dx * sideSign * off;
-        // never leave a row tree on another road's carriageway (junctions)
-        if (insideExtendedCarriageway(tx, ty, tr.roadIdx)) continue;
-        if (nearPoint(crossPts, tx, ty, 7 * 7)) continue; // keep crossings clear
-        if (nearPoint(stopPts, tx, ty, 9 * 9)) continue;  // keep stops clear
-        const species = rng() < 0.12 ? 2 : (rng() < 0.45 ? 1 : 0);
-        // tree rows stand on the pavement strip of their own road
-        addTree(tx, tr.y + PAVE_H, -ty, species, 0.8 + rng() * 0.5, tr.roadIdx);
-        placedSide++;
-        nStreet++;
-      }
-    }
-  }
-
-  // scatter in parks and woods (denser in wood); keep the original
-  // data.areas index so the trees stand on the area's actual ribbon Y
-  const greenAreas = (data.areas || [])
-    .map((a, i) => ({ a, i }))
-    .filter((e) => e.a && (e.a.cat === 'park' || e.a.cat === 'wood') &&
-      Array.isArray(e.a.ring) && e.a.ring.length >= 3);
-  for (const ga of greenAreas) {
-    const a = ga.a;
-    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    for (const p of a.ring) {
-      if (p[0] < minX) minX = p[0];
-      if (p[0] > maxX) maxX = p[0];
-      if (p[1] < minY) minY = p[1];
-      if (p[1] > maxY) maxY = p[1];
-    }
-    const areaM2 = (maxX - minX) * (maxY - minY);
-    const dens = a.cat === 'wood' ? 34 : 110; // m² per tree
-    const want = Math.min(420, Math.max(4, Math.floor(areaM2 / dens)));
-    let placed = 0, tries = 0;
-    while (placed < want && tries < want * 14) {
-      tries++;
-      const x = minX + rng() * (maxX - minX);
-      const y = minY + rng() * (maxY - minY);
-      if (!pointInRing(x, y, a.ring)) continue;
-      // park/wood rings may overlap roads - keep scatter trees off carriageways
-      if (insideExtendedCarriageway(x, y, -1)) continue;
-      const species = a.cat === 'wood'
-        ? (rng() < 0.5 ? 2 : (rng() < 0.5 ? 1 : 0))
-        : (rng() < 0.15 ? 2 : (rng() < 0.5 ? 1 : 0));
-      addTree(x, areaYOf(ga.i), -y, species, 0.75 + rng() * 0.65);
-      placed++;
-      nPark++;
-    }
-  }
-
-  // ---- extra tree content: helpers, OSM trees, courtyards, hedges ----
-  // Separate rng stream, so the existing `rng` sequence (shared with the car /
-  // pedestrian placement above and below) is not disturbed.
-  const rngVeg = mulberry32(917333);
-
   function areaBB(ring) {
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const p of ring) {
@@ -4228,7 +4163,6 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     }
     return { ring, minX, minY, maxX, maxY };
   }
-  const greenBB = greenAreas.map((e) => areaBB(e.a.ring));
 
   // Building spatial hash: cell -> building indices whose padded bbox touches
   // the cell. The pad (>= the 4 m clearance used below) guarantees that a
@@ -4310,16 +4244,122 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     return count >= minCount;
   }
 
+  // Is (x, y) inside a rendered pavement strip (traffic-pavements)? Same
+  // band test surfaceYAt uses: nearest paved road within 14 m, perpendicular
+  // distance from its centre line between PAVE_INNER and PAVE_INNER+PAVE_W
+  // outside the kerb line. Trees never plant in the sidewalk, whatever
+  // source placed them.
+  function inPavementStrip(x, y) {
+    const nr = nearestRoad(x, y, 14);
+    if (!nr || !paveWOf.has(nr.road)) return false;
+    let bestD2 = Infinity;
+    for (let i = 0; i < nSegs; i++) {
+      if (segR[i] !== nr.road) continue;
+      const ax = segAX[i], ay = segAY[i];
+      const dx = segBX[i] - ax, dy = segBY[i] - ay;
+      const L2 = dx * dx + dy * dy;
+      let t = L2 > 1e-12 ? ((x - ax) * dx + (y - ay) * dy) / L2 : 0;
+      if (t < 0) t = 0; else if (t > 1) t = 1;
+      const qx = ax + dx * t - x, qy = ay + dy * t - y;
+      const d2 = qx * qx + qy * qy;
+      if (d2 < bestD2) bestD2 = d2;
+    }
+    const dist = Math.sqrt(bestD2);
+    return dist >= nr.w / 2 + PAVE_INNER &&
+      dist <= nr.w / 2 + PAVE_INNER + PAVE_W;
+  }
+
+  // rows on the verge of residential / tertiary / secondary streets:
+  // OUTSIDE the pavement strip (never planted in the sidewalk), >= 1.2 m
+  // clear of any building footprint
+  for (const tr of treeRoads) {
+    if (nTrees >= TREE_CAP) break;
+    for (const sideSign of [1, -1]) {
+      let s = 6 + rng() * 6;
+      let placedSide = 0;
+      while (s < tr.path.len - 6 && placedSide < 50 && nTrees < TREE_CAP) {
+        s += 9 + rng() * 4; // 9-13 m pitch
+        if (rng() < 0.18) continue; // occasional gap in the row
+        const seg = posAt(tr.path, s, 0, _P);
+        const cx = _P.x, cy = _P.y;
+        const dx = tr.path.segDX[seg], dy = tr.path.segDY[seg];
+        // beyond the pavement strip (outer edge + 0.9 m into the verge) —
+        // trees stand on grass beside the sidewalk, not in it
+        const off = tr.w / 2 + PAVE_INNER + PAVE_W + 0.9;
+        const tx = cx + dy * sideSign * off;
+        const ty = cy - dx * sideSign * off;
+        // never leave a row tree on another road's carriageway (junctions)
+        if (insideExtendedCarriageway(tx, ty, tr.roadIdx)) continue;
+        // nor inside / hard against a building fronting the street
+        if (!clearOfBuildings(tx, ty, 1.2)) continue;
+        if (inPavementStrip(tx, ty)) continue; // defensive: offset is already beyond the strip
+        if (nearPoint(crossPts, tx, ty, 7 * 7)) continue; // keep crossings clear
+        if (nearPoint(stopPts, tx, ty, 9 * 9)) continue;  // keep stops clear
+        const species = rng() < 0.12 ? 2 : (rng() < 0.45 ? 1 : 0);
+        // Y: the surface actually under the spot (area ribbon / ground
+        // plane) — the spot is beyond the pavement strip
+        addTree(tx, surfaceYAt(tx, ty), -ty, species, 0.8 + rng() * 0.5, tr.roadIdx);
+        placedSide++;
+        nStreet++;
+      }
+    }
+  }
+
+  // scatter in parks and woods (denser in wood); keep the original
+  // data.areas index so the trees stand on the area's actual ribbon Y
+  const greenAreas = (data.areas || [])
+    .map((a, i) => ({ a, i }))
+    .filter((e) => e.a && (e.a.cat === 'park' || e.a.cat === 'wood') &&
+      Array.isArray(e.a.ring) && e.a.ring.length >= 3);
+  const greenBB = greenAreas.map((e) => areaBB(e.a.ring));
+  for (const ga of greenAreas) {
+    const a = ga.a;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const p of a.ring) {
+      if (p[0] < minX) minX = p[0];
+      if (p[0] > maxX) maxX = p[0];
+      if (p[1] < minY) minY = p[1];
+      if (p[1] > maxY) maxY = p[1];
+    }
+    const areaM2 = (maxX - minX) * (maxY - minY);
+    const dens = a.cat === 'wood' ? 34 : 110; // m² per tree
+    const want = Math.min(420, Math.max(4, Math.floor(areaM2 / dens)));
+    let placed = 0, tries = 0;
+    while (placed < want && tries < want * 14) {
+      tries++;
+      const x = minX + rng() * (maxX - minX);
+      const y = minY + rng() * (maxY - minY);
+      if (!pointInRing(x, y, a.ring)) continue;
+      // park/wood rings may overlap roads and buildings — keep scatter
+      // trees off carriageways and clear of building footprints
+      if (insideExtendedCarriageway(x, y, -1)) continue;
+      if (!clearOfBuildings(x, y, 1.2)) continue;
+      if (inPavementStrip(x, y)) continue; // never plant in the sidewalk
+      const species = a.cat === 'wood'
+        ? (rng() < 0.5 ? 2 : (rng() < 0.5 ? 1 : 0))
+        : (rng() < 0.15 ? 2 : (rng() < 0.5 ? 1 : 0));
+      addTree(x, areaYOf(ga.i), -y, species, 0.75 + rng() * 0.65);
+      placed++;
+      nPark++;
+    }
+  }
+
+  // ---- extra tree content: helpers, OSM trees, courtyards, hedges ----
+  // Separate rng stream, so the existing `rng` sequence (shared with the car /
+  // pedestrian placement above and below) is not disturbed.
+  const rngVeg = mulberry32(917333);
+
   // Real OSM trees: the extract carries individual trees as [x, y] scene
   // points -> world (x, -y). Same idea as the generated ones: none on a
-  // carriageway, none inside a building.
+  // carriageway, none inside (or hard against) a building.
   let nOsm = 0;
   {
     for (const t of (data.trees || [])) {
       if (!t || t.length !== 2) continue;
       const x = t[0], y = t[1];
       if (insideExtendedCarriageway(x, y, -1)) continue;
-      if (insideAnyBuilding(x, y)) continue;
+      if (!clearOfBuildings(x, y, 1.2)) continue;
+      if (inPavementStrip(x, y)) continue; // never plant in the sidewalk
       // stand on the surface actually under the point: pavement strip of a
       // paved road, the containing area's ribbon, or the ground plane
       const ty = surfaceYAt(x, y);
@@ -4345,6 +4385,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     }
     function spotOk(x, y) {
       if (insideExtendedCarriageway(x, y, -1)) return false;
+      if (inPavementStrip(x, y)) return false; // never plant in the sidewalk
       if (!clearOfBuildings(x, y, 4)) return false;
       for (const e of entPts) {
         const dx = e[0] - x, dy = e[1] - y;
@@ -4427,8 +4468,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         if (sgn == null ||
             insideExtendedCarriageway(
               cx + dy * sgn * off, cy - dx * sgn * off, tr.roadIdx, dx, dy) ||
-            insideAnyBuilding(
-              cx + dy * sgn * off, cy - dx * sgn * off) ||
+            !clearOfBuildings(
+              cx + dy * sgn * off, cy - dx * sgn * off, 0.4) ||
             !want(cx + dy * sgn * off, cy - dx * sgn * off,
               cx + dy * sgn * pr, cy - dx * sgn * pr, cx, cy)) {
           if (run.length) { takeRun(run); run = []; }
@@ -4532,6 +4573,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   // (parallel/median overlaps left alone on purpose); parked cars, lot cars,
   // trees and pedestrians are tested against ANY other carriageway segment.
   let auditParked = 0, auditLots = 0, auditTrees = 0, auditWalkers = 0;
+  let auditTreesInBuildings = 0;
   {
     for (const c of cars) {
       if (!c.parked) continue;
@@ -4549,6 +4591,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     for (let i = 0; i < nTrees; i++) {
       // world z = -scene y
       if (insideExtendedCarriageway(treeXs[i], -treeZs[i], treeOwn[i])) auditTrees++;
+      if (insideAnyBuilding(treeXs[i], -treeZs[i])) auditTreesInBuildings++;
     }
     for (const p of people) {
       const seg = posAt(p.path, p.s, 0, _P);
@@ -4565,6 +4608,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     ', parked=' + auditParked + ', lots=' + auditLots +
     ', trees=' + auditTrees + ', walkers=' + auditWalkers +
     ' (total=' + onCarriageway + ')');
+  console.log('[traffic] trees in buildings: ' + auditTreesInBuildings);
 
   // place every instance once, so the very first frame (before any update)
   // already shows vehicles at their start positions instead of at the origin
@@ -4581,7 +4625,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       cars: nCars, people: nPeople, buses: nBuses,
       wires: wireSources.length, stops: stopSpots.length, crossings: nCrossStripes,
       trees: nTrees, parkedLots: lotSpots.length,
-      onCarriageway: onCarriageway,
+      onCarriageway: onCarriageway, treesInBuildings: auditTreesInBuildings,
       lampPosts: lampPostMesh ? lampPostMesh.count : 0,
       lampedRoads: lampedRoads.size,
     },
