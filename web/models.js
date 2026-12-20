@@ -475,6 +475,8 @@ function buildTransit(THREE, kind, lod) {
   // around each door so the dark door frame reads as a real opening once the
   // leaves slide apart (see the doors loop below)
   const doorZ = [7.15, 0.35, -4.80];
+  const DOOR_SX = -1; // doors on the RIGHT side only: facing +Z, the
+  // right hand is -X (RotationY maps local -X to world (-cos yaw, sin yaw))
   const DOOR_HALF = 0.69;
   const zSegs = (z0, z1) => {
     const cuts = doorZ.map((z) => [z - DOOR_HALF, z + DOOR_HALF])
@@ -499,10 +501,13 @@ function buildTransit(THREE, kind, lod) {
     // 0.84..2.45 (header) and the floor is visible through it.
     const doorIn = doorZ.filter((dz) => dz > z0 && dz < z1);
     for (const sx of [1, -1]) {
-      for (const [a, b] of zSegs(z0, z1))
+      // Only the right side (DOOR_SX) is cut at door zones; the left side
+      // keeps a continuous lower panel, header and glass (no fake doorway).
+      const segs = sx === DOOR_SX ? zSegs(z0, z1) : [[z0, z1]];
+      for (const [a, b] of segs)
         paint.push(partBox(THREE, 0.06, 0.70, b - a, sx * (W / 2 - 0.03), 1.40, (a + b) / 2, bodyCol)); // lower side
       paint.push(partBox(THREE, 0.06, 0.25, len, sx * (W / 2 - 0.03), 2.575, cz, bodyCol)); // header above glass
-      for (const dz of doorIn)
+      if (sx === DOOR_SX) for (const dz of doorIn)
         paint.push(partBox(THREE, 0.06, 0.24, 1.38, sx * (W / 2 - 0.03), 0.72, dz, bodyCol)); // door sill
     }
     // outer end face only (front of the front section / rear of the rear
@@ -510,12 +515,21 @@ function buildTransit(THREE, kind, lod) {
     // the bellows instead of being walled off from each other
     paint.push(partBox(THREE, W - 0.12, 0.70, 0.06, 0, 1.40,
       withFront ? z1 - 0.03 : z0 + 0.03, bodyCol));
-    for (const [a, b] of zSegs(z0, z1))
-      trim.push(partBox(THREE, W, 0.60, b - a, 0, 0.75, (a + b) / 2, '#31353b')); // skirt
+    // skirt: side bands only (right side cut at doors, left continuous);
+    // the underbelly box below covers the gap between them
+    for (const sx of [1, -1]) {
+      const segs = sx === DOOR_SX ? zSegs(z0, z1) : [[z0, z1]];
+      for (const [a, b] of segs)
+        trim.push(partBox(THREE, 0.06, 0.60, b - a, sx * (W / 2 - 0.03), 0.75, (a + b) / 2, '#31353b'));
+    }
     for (const dz of doorIn)
       trim.push(partBox(THREE, W - 0.10, 0.24, 1.38, 0, 0.72, dz, '#31353b')); // door threshold
-    for (const [a, b] of zSegs(z0 + 0.3, z1 - 0.3)) {                      // window band
-      glass.push(partBox(THREE, W + 0.02, 0.70, b - a, 0, 2.10, (a + b) / 2, GLASS_COL));
+    // window band: thin side glass per side (right cut at doors, left
+    // continuous) — a single full-width slab would wall off the cabin
+    for (const sx of [1, -1]) {
+      const segs = sx === DOOR_SX ? zSegs(z0 + 0.3, z1 - 0.3) : [[z0 + 0.3, z1 - 0.3]];
+      for (const [a, b] of segs)
+        glass.push(partBox(THREE, 0.06, 0.70, b - a, sx * (W / 2 - 0.03), 2.10, (a + b) / 2, GLASS_COL));
     }
     trim.push(partBox(THREE, W - 0.10, 0.14, len - 0.2, 0, 2.77, cz, '#c9ced3')); // roof
     // interior: floor, ceiling, transverse seat rows (skip door zones)
@@ -573,7 +587,7 @@ function buildTransit(THREE, kind, lod) {
     return g;
   };
   for (const z of doorZ) {
-    for (const sx of [1, -1]) {
+    for (const sx of [DOOR_SX]) { // right side only
       // border only: posts at the opening edges + a top bar — the centre
       // stays clear so an open door shows the cabin, not a dark slab
       for (const half of [1, -1])
@@ -625,13 +639,13 @@ function buildTransit(THREE, kind, lod) {
     trim.push(partBox(THREE, 0.90, 0.06, 0.14, 0, 5.45, -4.55, '#8b9096'));
   }
 
-  // livery stripe (white; tint per instance) — follows both sections, cut
-  // around the door openings like the window band
+  // livery stripe (white; tint per instance) — side bands only (right cut
+  // around the door openings, left continuous), like the window band
   const stripe = mergeParts([
-    ...zSegs(-0.75, 8.95).map(([a, b]) =>
-      partBox(THREE, W + 0.06, 0.34, b - a, 0, 1.30, (a + b) / 2, '#ffffff')),
-    ...zSegs(-8.95, -2.05).map(([a, b]) =>
-      partBox(THREE, W + 0.06, 0.34, b - a, 0, 1.30, (a + b) / 2, '#ffffff')),
+    ...[[-0.75, 8.95], [-8.95, -2.05]].flatMap(([z0, z1]) =>
+      [1, -1].flatMap((sx) =>
+        (sx === DOOR_SX ? zSegs(z0, z1) : [[z0, z1]]).map(([a, b]) =>
+          partBox(THREE, 0.06, 0.34, b - a, sx * (W / 2 + 0.01), 1.30, (a + b) / 2, '#ffffff')))),
   ]);
 
   // night-light anchors

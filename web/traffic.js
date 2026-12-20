@@ -3632,16 +3632,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       // swing arc, smoothstep settle blend, continuous 86-loop flip), so no
       // extra slew is applied here; the heading probe reads this.
       b.drawYaw = fyaw;
-
-      // 22c: door world positions — two doors at +/-3.2 m from the
-      // front-section centre along the heading (scene forward =
-      // (sin fyaw, -cos fyaw)), plus the last pose for vehicleAtStop.
-      {
-        const sY = Math.sin(fyaw), cY = Math.cos(fyaw);
-        b.doors[0][0] = fpx + sY * 3.2; b.doors[0][1] = fpy - cY * 3.2;
-        b.doors[1][0] = fpx - sY * 3.2; b.doors[1][1] = fpy + cY * 3.2;
-        b.lastPose.x = fpx; b.lastPose.y = fpy; b.lastPose.yaw = fyaw;
-      }
+      b.lastPose.x = fpx; b.lastPose.y = fpy; b.lastPose.yaw = fyaw;
       if (heldNow) assignBoard(b, b.stopIdx);
 
       // ---- articulated rear section: trailer kinematics. The rear
@@ -3669,6 +3660,21 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       tr.ay = hpy + TR_HITCH_TO_AXLE * Math.cos(tr.th);
       const rcx = tr.ax + TR_AXLE * Math.sin(tr.th);
       const rcy = tr.ay - TR_AXLE * Math.cos(tr.th);
+
+      // 22c: door world positions — RIGHT side only (local x = -1.25,
+      // facing +Z the right hand is -X). One front-section door (local z
+      // 0.35, front pose) and one rear-section door (local z -4.80, rear
+      // pose) — the actual openings, on the wall plane, so boarding walks
+      // to the doorway instead of through the centreline. Scene forward =
+      // (sin yaw, -cos yaw); scene right = (-cos yaw, -sin yaw).
+      {
+        const doorAt = (cx, cy, yaw, lz) => {
+          const sY = Math.sin(yaw), cY = Math.cos(yaw);
+          return [cx + sY * lz - cY * 1.25, cy - cY * lz - sY * 1.25];
+        };
+        b.doors[0] = doorAt(fpx, fpy, fyaw, 0.35);
+        b.doors[1] = doorAt(rcx, rcy, tr.th, -4.80);
+      }
 
       // 24: doors slide open while the vehicle holds at a stop (avatarHold
       // freezes dwell > 0, so boarding/alighting keeps them open too) and

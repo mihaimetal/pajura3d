@@ -518,6 +518,14 @@ export function createWalkMode(opts) {
     return [d[0], -d[1]];
   }
 
+  // Avatar lateral position in the vehicle's local frame: lx = ox*cos - oz*sin
+  // (inverse RotationY). Doors are on the right (lx = -1.25), so the avatar
+  // must be on the right half (lx < -1.0) to board — never via the left wall.
+  function avatarLocalLx(info) {
+    const ox = x - info.pos[0], oz = z + info.pos[1];
+    return ox * Math.cos(info.yaw) - oz * Math.sin(info.yaw);
+  }
+
   function insideAnyBuilding(px, pz) {
     const cgx = Math.floor(px / CELL), cgz = Math.floor(pz / CELL);
     for (let gx = cgx - 1; gx <= cgx + 1; gx++) {
@@ -554,8 +562,9 @@ export function createWalkMode(opts) {
         if (d < bestD) { bestD = d; bestDoor = di; }
       }
     }
-    boardHit = hit && bestDoor >= 0 && bestD <= BOARD_REACH &&
-      traffic.vehicleInfo(hit.vehicle).doorOpen > 0.5 ?
+    const info = hit ? traffic.vehicleInfo(hit.vehicle) : null;
+    boardHit = info && bestDoor >= 0 && bestD <= BOARD_REACH &&
+      info.doorOpen > 0.5 && avatarLocalLx(info) < -1.0 ?
       { vehicle: hit.vehicle, doorIdx: bestDoor } : null;
   }
 
@@ -574,6 +583,7 @@ export function createWalkMode(opts) {
       if (!v) continue;
       const info = traffic.vehicleInfo(v);
       if (!info || !info.holding || info.doorOpen <= 0.5) continue;
+      if (avatarLocalLx(info) >= -1.0) continue; // right side only
       // door index = the centreline door point nearest the hit point
       let bi = -1, bd = Infinity;
       for (let di = 0; di < info.doors.length; di++) {
@@ -588,8 +598,8 @@ export function createWalkMode(opts) {
     // second pass: a click through an OPEN doorway hits the far wall,
     // front face, floor or glass, not a door leaf — the doorway centre
     // is empty space, and raycast ignores the shader slide. Test
-    // analytically whether the ray crosses a side plane (model lx =
-    // +/-1.25) inside a door opening (lz within 0.75 of a doorZ,
+    // analytically whether the ray crosses the right side plane (model lx
+    // = -1.25) inside a door opening (lz within 0.75 of a doorZ,
     // y 0.84..2.45), then require a hit on the held bus near the avatar
     // behind that plane. A window / panel crossing fails the door-zone
     // test, so clicking mid-cabin does not board.
@@ -597,7 +607,8 @@ export function createWalkMode(opts) {
       const near = traffic.vehicleAtStop([x, -z], 6);
       if (near) {
         const info = traffic.vehicleInfo(near.vehicle);
-        if (info && info.holding && info.doorOpen > 0.5) {
+        if (info && info.holding && info.doorOpen > 0.5 &&
+            avatarLocalLx(info) < -1.0) {
           const o = boardRay.ray.origin, d = boardRay.ray.direction;
           const ox = o.x - info.pos[0], oz = o.z + info.pos[1];
           const sy = Math.sin(info.yaw), cy = Math.cos(info.yaw);
@@ -605,7 +616,9 @@ export function createWalkMode(opts) {
           const ldx = d.x * cy - d.z * sy, ldz = d.x * sy + d.z * cy;
           let crossT = Infinity;
           if (Math.abs(ldx) > 1e-9) {
-            for (const side of [1.25, -1.25]) {
+            // right side plane only (local x = -1.25): a ray through the
+            // left wall / left window must never board
+            for (const side of [-1.25]) {
               const t = (side - lx0) / ldx;
               if (t <= 0 || t >= crossT) continue;
               const y = o.y + d.y * t, lz = lz0 + ldz * t;
@@ -675,12 +688,9 @@ export function createWalkMode(opts) {
     v.avatarHold = true;
     const dw = doorWorld(info, ride.doorIdx);
     const dx = dw[0], dz = dw[1];
-    // outward normal: the door's offset relative to the vehicle centre —
-    // the side of the heading pointing away from pos, normalised
-    const px = info.pos[0], pz = -info.pos[1];
-    let nx = dx - px, nz = dz - pz;
-    const nl = Math.hypot(nx, nz);
-    if (nl > 1e-6) { nx /= nl; nz /= nl; } else { nx = 0; nz = 0; }
+    // outward normal: right side of the heading (local x = -1.25), in
+    // world (x, z): (-cos yaw, sin yaw) — step OFF the side, not forward
+    const nx = -Math.cos(info.yaw), nz = Math.sin(info.yaw);
     // pavement point 3 m from the door along the outward normal; inside a
     // building footprint -> fall back to door + outward * 2
     let tx = dx + nx * 3, tz = dz + nz * 3;
@@ -849,8 +859,8 @@ export function createWalkMode(opts) {
       const info = traffic && traffic.vehicleInfo
         ? traffic.vehicleInfo(ride.vehicle) : null;
       if (info) {
-        // RotationY(yaw) maps local +Z to world (-sin yaw, cos yaw)
-        const fx = -Math.sin(info.yaw), fz = Math.cos(info.yaw); // world forward
+        // RotationY(yaw) maps local +Z to world (sin yaw, cos yaw)
+        const fx = Math.sin(info.yaw), fz = Math.cos(info.yaw); // world forward
         // stand in the aisle gap between seat rows (1.5 and 2.85 m)
         x = info.pos[0] + fx * 2.1;
         z = -info.pos[1] + fz * 2.1;
@@ -896,8 +906,8 @@ export function createWalkMode(opts) {
             // through the cabin and windscreen — snap rigidly to the
             // vehicle so turns never clip through the bodywork. The
             // bellows (z -2..-0.8) is behind the camera, not in view.
-            // RotationY(yaw) maps local +Z to world (-sin yaw, cos yaw)
-            const fx = -Math.sin(info.yaw), fz = Math.cos(info.yaw);
+            // RotationY(yaw) maps local +Z to world (sin yaw, cos yaw)
+            const fx = Math.sin(info.yaw), fz = Math.cos(info.yaw);
             camWant.set(vx + fx * 0.2, vy + 2.35, vz + fz * 0.2);
             lookWant.set(vx + fx * 6, vy + 2.20, vz + fz * 6);
             camera.position.copy(camWant);
