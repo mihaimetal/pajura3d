@@ -2939,17 +2939,21 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     trim: splitGeomZ(tramMod.trim, BUS_SPLIT_Z),
     stripe: splitGeomZ(tramMod.stripe, BUS_SPLIT_Z),
   };
-  const trolPaint = mkBusMesh(trolMod.paint, trolMod.material, nTrol,
+  // Front meshes use the split FRONT halves only; the rear halves are drawn
+  // separately (below) with trailer kinematics. Using the unsplit geometry
+  // here drew the rear section twice — once rigid with the front and once
+  // trailing behind it.
+  const trolPaint = mkBusMesh(trolSplit.paint.front, trolMod.material, nTrol,
     'traffic-trolleybuses', true);
-  const trolTrim = mkBusMesh(trolMod.trim, trolMod.material, nTrol,
+  const trolTrim = mkBusMesh(trolSplit.trim.front, trolMod.material, nTrol,
     'traffic-trolleybus-trims', true);
-  const trolStripe = mkBusMesh(trolMod.stripe, trolMod.material, nTrol,
+  const trolStripe = mkBusMesh(trolSplit.stripe.front, trolMod.material, nTrol,
     'traffic-trolleybus-stripes', true);
-  const tramPaint = mkBusMesh(tramMod.paint, tramMod.material, nTram,
+  const tramPaint = mkBusMesh(tramSplit.paint.front, tramMod.material, nTram,
     'traffic-trams', true);
-  const tramTrim = mkBusMesh(tramMod.trim, tramMod.material, nTram,
+  const tramTrim = mkBusMesh(tramSplit.trim.front, tramMod.material, nTram,
     'traffic-trams-trims', true);
-  const tramStripe = mkBusMesh(tramMod.stripe, tramMod.material, nTram,
+  const tramStripe = mkBusMesh(tramSplit.stripe.front, tramMod.material, nTram,
     'traffic-trams-stripes', true);
   // rear (trailer) sections: same counts, driven by their own kinematics
   const trolPaintR = mkBusMesh(trolSplit.paint.rear, trolMod.material, nTrol,
