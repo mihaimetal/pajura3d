@@ -893,6 +893,9 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     }
     // headlight beams start at the model's front face (length/2 ahead)
     c.front = models.car(c.style).dims.len / 2;
+    // collision box (scene frame): half length / half width of the model
+    c.hl = c.front;
+    c.hw = models.car(c.style).dims.wid / 2;
   }
 
   // One paint/trim pair per style, plus head/tail light meshes for the
@@ -995,6 +998,11 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       const rx = dy * c.lane * c.dir, ry = -dx * c.lane * c.dir;
       wx = _P.x + rx; wy = d.y + 0.02; wz = -(_P.y + ry);
     }
+    // collision snapshot pose (scene coords, previous-frame state next
+    // update): centre + unit scene forward (sin yaw, -cos yaw)
+    c._x = wx; c._y = -wz;
+    c._fx = Math.sin(yaw); c._fy = -Math.cos(yaw);
+    c._v = c.turn ? (c.turn.stepV != null ? c.turn.stepV : c.turn.v) : (c.v || 0);
     // Slew the drawn yaw towards the path yaw along the shortest angle, at
     // most YAW_SLEW_RATE*dt per step (same rate when stopped). Initialised
     // to the path yaw on the first write (spawn), so new cars never spin. A
@@ -1470,7 +1478,20 @@ export function createTraffic(THREE, scene, data, opts = {}) {
 
   function updateCarTurn(c, dt) {
     const t = c.turn;
-    t.s += t.v * dt;
+    // Persistent turn speed, accel/brake-limited like straight driving:
+    // collisions brake / wait mid-turn instead of driving into a vehicle
+    // or building ahead (the turn still completes once clear)
+    if (t.stepV === undefined) t.stepV = t.v;
+    let target = t.v;
+    if (c._x !== undefined) {
+      target = collisionCap(c._x, c._y, c._fx, c._fy, c.hl, c.hw,
+        t.stepV, t.v, 4.5, 1.2, c, c._waitT > 3 ? c._blocker : null, 'car');
+      if (target <= 0.05 && t.stepV < 0.3) { c._waitT = (c._waitT || 0) + dt; }
+      else if (t.stepV > 1.0) c._waitT = 0;
+    }
+    const dv = target - t.stepV;
+    t.stepV += Math.max(-4.5 * dt, Math.min(1.8 * dt, dv));
+    t.s += t.stepV * dt;
     if (t.s >= t.path.len) {
       // done: join the new road (or the same road, opposite direction)
       const old = roadCars[c.di];
@@ -1478,7 +1499,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       if (oi >= 0) old.splice(oi, 1);
       c.di = t.toDi; c.dir = t.toDir; c.s = t.toS;
       c.seg = 0; c.turn = null;
-      c.v = t.v; // resume from the turn speed, accel-limit takes over
+      c.v = t.stepV; // resume from the actual turn speed, accel-limit takes over
       roadCars[c.di].push(c);
     }
   }
@@ -1528,7 +1549,15 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           ? 0.45 + 0.55 * Math.max(distEnd, 0) / TURN_SLOW_R : 1;
         // curvature limit: brake into the fillet arcs, accelerate out
         const li = segAt(d.path, c.s, c.seg);
-        const vT = c.speed * Math.min(slow, d.lim[li] || 1);
+        let vT = c.speed * Math.min(slow, d.lim[li] || 1);
+        // collisions: follow / brake / wait behind other vehicles, people
+        // and buildings ahead instead of driving through them
+        if (c._x !== undefined) {
+          vT = collisionCap(c._x, c._y, c._fx, c._fy, c.hl, c.hw,
+            c.v, vT, 5.5, 1.2, c, c._waitT > 3 ? c._blocker : null, 'car');
+          if (vT <= 0.05 && c.v < 0.3) c._waitT = (c._waitT || 0) + dt;
+          else if (c.v > 1.0) c._waitT = 0;
+        }
         const dv = vT - c.v;
         const acc = dv < 0 ? 5.5 : 1.8; // m/s^2 brake / accel
         c.v += Math.max(-acc * dt, Math.min(acc * dt, dv));
@@ -2297,7 +2326,17 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           }
         }
       } else {
-        p.s += p.dir * p.speed * dt;
+        // people-people: do not walk through the person directly ahead on
+        // the same path — match their speed, or stop behind them
+        let spd = p.speed;
+        for (let j = 0; j < nPeople; j++) {
+          const q = people[j];
+          if (q === p || q.path !== p.path || q.dir !== p.dir) continue;
+          if (q.wait || q.board || q.alight || q.riding || q.enter) continue;
+          const gap = (q.s - p.s) * p.dir;
+          if (gap > 0 && gap < 1.4) spd = Math.min(spd, Math.max(0, q.speed - 0.3));
+        }
+        p.s += p.dir * spd * dt;
         if (p.s >= p.path.len - 0.3 || p.s <= 0.3) {
           // At a path end that has a spawn portal (an outside end) the
           // walker despawns and reappears at a portal (outside, walking in);
@@ -2409,6 +2448,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
             : en.phase === 2 ? 0 : Math.max(0, en.tf);
         }
       }
+      // collision snapshot pose (scene coords); hidden people (riding /
+      // inside a building / fading) are not obstacles
+      p._x = px; p._y = -pz; p._vis = scale > 0.1;
+      p._v = p.wait ? 0 : (p.board || p.alight ? 1.3 : (p.speed || 0));
       // the walk shader adds the vertical bob / idle sway (aMove/aPhase);
       // hidden parts (no bag/skirt/hat/...) collapse to the zero matrix
       _m.makeRotationY(yawD);
@@ -3276,7 +3319,15 @@ export function createTraffic(THREE, scene, data, opts = {}) {
 
   function updateBusSwing(b, dt) {
     const sw = b.swing;
-    sw.phi += (BUS_TURN_V / sw.R) * dt;
+    // collisions: wait at the terminus if a vehicle is in the swing arc
+    let vSwing = BUS_TURN_V;
+    if (b._front) {
+      vSwing = collisionCap(b._front.x, b._front.y, b._front.fx, b._front.fy,
+        5.5, 1.25, b._front.v, BUS_TURN_V, 3.5, 2.0, b,
+        b._waitT > 3 ? b._blocker : null, 'bus');
+      if (vSwing <= 0.05) b._waitT = (b._waitT || 0) + dt; else if (vSwing > 1.0) b._waitT = 0;
+    }
+    sw.phi += (vSwing / sw.R) * dt;
     if (sw.phi >= Math.PI) {
       // arc done: flip direction, resume the polyline, start the settle blend
       const p1x = sw.p0x + 2 * sw.R * sw.swx;
@@ -3441,7 +3492,14 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         lr.seg = li;
         const distEnd = d.path.len - (d.loopS + lr.s);
         const slow = distEnd < 12 ? 0.4 + 0.6 * Math.max(distEnd, 0) / 12 : 1;
-        const vT = b.speed * Math.min(slow, d.lim[li] || 1);
+        let vT = b.speed * Math.min(slow, d.lim[li] || 1);
+        if (b._front) {
+          vT = collisionCap(b._front.x, b._front.y, b._front.fx, b._front.fy,
+            5.5, 1.25, b.v, vT, 4.5, 2.0, b,
+            b._waitT > 3 ? b._blocker : null, 'bus');
+          if (vT <= 0.05 && b.v < 0.3) b._waitT = (b._waitT || 0) + dt;
+          else if (b.v > 1.0) b._waitT = 0;
+        }
         const dv = vT - b.v;
         const acc = dv < 0 ? 4.5 : 1.4;
         b.v += Math.max(-acc * dt, Math.min(acc * dt, dv));
@@ -3464,8 +3522,16 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       } else if (b.settle) {
         // settle: blend from the arc end onto the polyline lane
         const st = b.settle;
-        st.traveled += b.v * dt;
-        b.s += b.dir * b.v * dt;
+        let stepV = b.v;
+        if (b._front) {
+          stepV = collisionCap(b._front.x, b._front.y, b._front.fx, b._front.fy,
+            5.5, 1.25, b.v, b.v, 4.5, 2.0, b,
+            b._waitT > 3 ? b._blocker : null, 'bus');
+          if (stepV <= 0.05 && b.v < 0.3) b._waitT = (b._waitT || 0) + dt;
+          else if (b.v > 1.0) b._waitT = 0;
+        }
+        st.traveled += stepV * dt;
+        b.s += b.dir * stepV * dt;
         if (st.traveled >= BUS_SETTLE_D) {
           b.settle = null;
           b.s = Math.min(Math.max(b.s, 0.5), r.path.len - 0.5);
@@ -3504,6 +3570,15 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         if (holdJ >= 0 && holdD <= STOP_BRAKE_D) {
           vT = Math.min(vT, holdD > 0
             ? Math.sqrt(2 * STOP_BRAKE_A * holdD) : 0);
+        }
+        // collisions: follow / brake / wait behind other vehicles, people
+        // and buildings ahead (the stop-hold profile above still wins)
+        if (b._front) {
+          vT = collisionCap(b._front.x, b._front.y, b._front.fx, b._front.fy,
+            5.5, 1.25, b.v, vT, 4.5, 2.0, b,
+            b._waitT > 3 ? b._blocker : null, 'bus');
+          if (vT <= 0.05 && b.v < 0.3) b._waitT = (b._waitT || 0) + dt;
+          else if (b.v > 1.0) b._waitT = 0;
         }
         const dv = vT - b.v;
         const acc = dv < 0 ? 4.5 : 1.4; // m/s^2 brake / accel
@@ -3641,6 +3716,11 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         b.doors[0][0] = fpx + sY * 3.2; b.doors[0][1] = fpy - cY * 3.2;
         b.doors[1][0] = fpx - sY * 3.2; b.doors[1][1] = fpy + cY * 3.2;
         b.lastPose.x = fpx; b.lastPose.y = fpy; b.lastPose.yaw = fyaw;
+        // collision snapshot: front-section centre is 3.5 m ahead of the
+        // path point (front geometry spans z -2..9); rear centre follows
+        // the trailer kinematics computed below
+        b._front = { x: fpx + Math.sin(fyaw) * 3.5, y: fpy - Math.cos(fyaw) * 3.5,
+          fx: Math.sin(fyaw), fy: -Math.cos(fyaw), v: vF };
       }
       if (heldNow) assignBoard(b, b.stopIdx);
 
@@ -3669,6 +3749,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       tr.ay = hpy + TR_HITCH_TO_AXLE * Math.cos(tr.th);
       const rcx = tr.ax + TR_AXLE * Math.sin(tr.th);
       const rcy = tr.ay - TR_AXLE * Math.cos(tr.th);
+      b._rear = { x: rcx, y: rcy, fx: Math.sin(tr.th), fy: -Math.cos(tr.th), v: vF };
 
       // 24: doors slide open while the vehicle holds at a stop (avatarHold
       // freezes dwell > 0, so boarding/alighting keeps them open too) and
@@ -4721,6 +4802,191 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     ' (total=' + onCarriageway + ')');
   console.log('[traffic] trees in buildings: ' + auditTreesInBuildings);
 
+  // -------------------------------------------------------------- collisions
+  // Vehicles are oriented boxes (OBBs) in scene coords; the snapshot below
+  // is built once per frame from the poses stored during the PREVIOUS
+  // frame's render pass (c._x/_fx, b._front/_rear, p._x), so every mover
+  // brakes / waits on the same stable picture instead of chasing state
+  // written half-way through the frame. People are circles (hl = hw = 0.35).
+  // Buildings are tested with a look-ahead ray (below). Nothing is ever
+  // teleported or pushed: a mover only gets a lower target speed, so it
+  // brakes or waits and resumes when the way is clear.
+  let collisionSnapshot = [];
+  const collStats = { cars: 0, buses: 0, veh: 0, person: 0, bld: 0 }; // capped movers this frame
+
+  function buildCollisionSnapshot() {
+    const out = [];
+    for (let i = 0; i < nCars; i++) {
+      const c = cars[i];
+      if (c._x === undefined) continue;
+      if (c._cid === undefined) c._cid = i;
+      out.push({ ref: c, kind: 'car', id: i, x: c._x, y: c._y, fx: c._fx, fy: c._fy,
+        hl: c.hl, hw: c.hw, v: c._v || 0 });
+    }
+    for (let i = 0; i < nBuses; i++) {
+      const b = buses[i];
+      if (b._cid === undefined) b._cid = 1000 + i;
+      if (b._front) out.push({ ref: b, kind: 'bus', id: 1000 + i, part: 'front',
+        x: b._front.x, y: b._front.y, fx: b._front.fx, fy: b._front.fy,
+        hl: 5.5, hw: 1.25, v: b._front.v || 0 });
+      if (b._rear) out.push({ ref: b, kind: 'bus', id: 1000 + i, part: 'rear',
+        x: b._rear.x, y: b._rear.y, fx: b._rear.fx, fy: b._rear.fy,
+        hl: 3.5, hw: 1.25, v: b._rear.v || 0 });
+    }
+    for (let i = 0; i < nPeople; i++) {
+      const p = people[i];
+      if (p._x === undefined || !p._vis) continue;
+      out.push({ ref: p, kind: 'person', x: p._x, y: p._y,
+        fx: 1, fy: 0, hl: 0.35, hw: 0.35, v: p._v || 0 });
+    }
+    collisionSnapshot = out;
+  }
+
+  // Building look-ahead: sample the front bumper (both corners + centre)
+  // along the heading up to the braking distance; if a sample lands inside
+  // a building ring, cap the speed so the vehicle stops before it.
+  const BLD_CELL = 24;
+  const bldGrid = new Map();
+  const bldList = [];
+  for (const b of (data.buildings || [])) {
+    if (!b || !Array.isArray(b.ring) || b.ring.length < 3) continue;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const p of b.ring) {
+      if (p[0] < minX) minX = p[0];
+      if (p[0] > maxX) maxX = p[0];
+      if (p[1] < minY) minY = p[1];
+      if (p[1] > maxY) maxY = p[1];
+    }
+    const idx = bldList.length;
+    bldList.push({ ring: b.ring, minX, minY, maxX, maxY });
+    for (let gx = Math.floor((minX - 1) / BLD_CELL); gx <= Math.floor((maxX + 1) / BLD_CELL); gx++) {
+      for (let gy = Math.floor((minY - 1) / BLD_CELL); gy <= Math.floor((maxY + 1) / BLD_CELL); gy++) {
+        const key = gx + ',' + gy;
+        let arr = bldGrid.get(key);
+        if (!arr) { arr = []; bldGrid.set(key, arr); }
+        arr.push(idx);
+      }
+    }
+  }
+  function pointInBuilding(x, y) {
+    const arr = bldGrid.get(Math.floor(x / BLD_CELL) + ',' + Math.floor(y / BLD_CELL));
+    if (!arr) return false;
+    for (const bi of arr) {
+      const b = bldList[bi];
+      if (x < b.minX || x > b.maxX || y < b.minY || y > b.maxY) continue;
+      if (pointInRing(x, y, b.ring)) return true;
+    }
+    return false;
+  }
+  function buildingAheadCap(x, y, fx, fy, hl, hw, vT, brake) {
+    if (vT <= 0.05 || !bldList.length) return vT;
+    const reach = vT * vT / (2 * brake) + 2;
+    const rx = fy, ry = -fx; // right of heading, scene coords
+    for (let d = 0; d <= reach; d += 2) {
+      const cx = x + fx * (hl + d), cy = y + fy * (hl + d);
+      if (pointInBuilding(cx, cy) ||
+          pointInBuilding(cx + rx * hw, cy + ry * hw) ||
+          pointInBuilding(cx - rx * hw, cy - ry * hw)) {
+        // Bumper already inside a ring (some roads run through building
+        // footprints in the data): braking cannot help, drive out.
+        if (d <= 0.5) return vT;
+        return Math.min(vT, Math.sqrt(2 * brake * Math.max(0, d - 0.5)));
+      }
+    }
+    return vT;
+  }
+
+  // Cap a mover's target speed given the snapshot. Returns the capped
+  // target. Same-direction traffic ahead: follow at their speed once the
+  // bumper gap is inside the follow window. Anything else in the corridor
+  // (crossing, oncoming with overlapping lanes, parked, person, building
+  // look-ahead): brake to a stop before its near edge. Oncoming traffic on
+  // a separate lane (|lat| >= 1.2 m) is ignored — lanes keep them apart.
+  function collisionCap(x, y, fx, fy, hl, hw, vNow, vT, brake, minGap,
+                        selfRef, ignoreRef, selfKind) {
+    if (vT <= 0.05) return vT;
+    const rx = fy, ry = -fx; // right of heading
+    let cap = vT;
+    let blockerRef = null;
+    const selfWait = selfRef._waitT || 0;
+    const selfId = selfRef._cid != null ? selfRef._cid : 0;
+    for (const o of collisionSnapshot) {
+      if (o.ref === selfRef || o.ref === ignoreRef) continue;
+      const dx = o.x - x, dy = o.y - y;
+      if (dx * dx + dy * dy > 1600) continue; // > 40 m: outside braking range
+      const along = dx * fx + dy * fy;   // + ahead of self
+      const lat = dx * rx + dy * ry;     // + to the right
+      // other box half-extent projected on self forward / right axes
+      const eFwd = o.hl * Math.abs(o.fx * fx + o.fy * fy) +
+                   o.hw * Math.abs((-o.fy) * fx + o.fx * fy);
+      const eLat = o.hl * Math.abs(o.fx * rx + o.fy * ry) +
+                   o.hw * Math.abs((-o.fy) * rx + o.fx * ry);
+      if (Math.abs(lat) >= eLat + hw + 0.15) continue; // clear laterally
+      if (along - eFwd <= -hl) { // entirely behind our rear bumper
+        if (selfRef._passRef === o.ref) selfRef._passRef = null;
+        continue;
+      }
+      // Sticky priority: once we have won the deadlock break over a
+      // stationary blocker, keep passing it until it is behind us —
+      // otherwise waitT resets as soon as we move and we re-brake.
+      if (selfRef._passRef === o.ref) continue;
+      // Deadlock break: a vehicle that has waited > 3 s on a stationary
+      // blocker that already overlaps its front (head-on pile, two cars
+      // turning the same way, parked car in the lane) proceeds through it
+      // if it has waited longest (tie: lower id). A same-direction leader
+      // with a clear gap ahead is NOT passable — followers wait for it.
+      const dotF = o.fx * fx + o.fy * fy;
+      if (selfWait > 3 && o.kind !== 'person' && o.v < 0.1 &&
+          (dotF <= 0.5 || o.ref.parked || along <= 0.5)) {
+        const oWait = o.ref._waitT || 0;
+        if (oWait < selfWait - 0.5 || (Math.abs(oWait - selfWait) <= 0.5 && o.id > selfId)) {
+          selfRef._passRef = o.ref;
+          continue;
+        }
+      }
+      const gap = along - hl - eFwd; // bumper-to-bumper, + = clear ahead
+      const sameDir = (o.fx * fx + o.fy * fy) > 0.5;
+      if (o.kind === 'person') {
+        // stop before a person in the corridor (they walk off pavements
+        // rarely; waiting costs nothing, running them over does)
+        if (gap < 1.0) {
+          const nc = Math.sqrt(2 * brake * Math.max(0, gap - 0.5));
+          if (nc < cap) { cap = nc; if (nc <= 0.05) blockerRef = o.ref; collStats.person++; }
+        }
+        continue;
+      }
+      if (dotF <= 0.5 && Math.abs(lat) >= 1.2) continue; // oncoming, separate lane
+      // Oncoming buses never block each other: trams run on a shared
+      // centreline (laneOffs = 0) by design, so two opposing trams would
+      // deadlock nose-to-nose forever. They pass on the track as before;
+      // same-direction following and car/bus oncoming rules still apply.
+      if (!sameDir && selfKind === 'bus' && o.kind === 'bus') continue;
+      // Bumper-based stop distance: how far our front bumper can still
+      // travel before it must hold minGap short of the other's near edge.
+      // (Using centre distance here would leave the bumper ~hl too fast
+      // and drive straight into the leader.)
+      const stopDist = gap - minGap;
+      if (sameDir && o.v > 0.1 && gap > 0.5) {
+        // following: keep a gap that grows with our own speed
+        const followDist = minGap + 1.5 + vNow * 0.7;
+        if (gap < followDist) cap = Math.min(cap, o.v + Math.max(0, gap - minGap) * 0.25);
+      }
+      if (stopDist < vT * vT / (2 * brake) + 1.5) {
+        const nc = stopDist > 0 ? Math.sqrt(2 * brake * stopDist) : 0;
+        if (nc < cap) { cap = nc; if (nc <= 0.05) blockerRef = o.ref; collStats.veh++; }
+      }
+    }
+    const beforeBld = cap;
+    cap = buildingAheadCap(x, y, fx, fy, hl, hw, cap, brake);
+    if (cap < beforeBld) collStats.bld++;
+    if (cap <= 0.05 && vT > 0.05 && blockerRef) selfRef._blocker = blockerRef;
+    if (cap < vT - 1e-6) {
+      if (selfRef && selfRef.route) collStats.buses++;
+      else if (selfRef && selfRef.di !== undefined) collStats.cars++;
+    }
+    return cap;
+  }
+
   // place every instance once, so the very first frame (before any update)
   // already shows vehicles at their start positions instead of at the origin
   updateCars(0);
@@ -4745,9 +5011,136 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       const step = Math.min(Math.max(dt || 0, 0), 0.1);
       simTime = typeof elapsedTime === 'number' ? elapsedTime : simTime + step;
       models.update(simTime); // drives the people walk-cycle shader uTime
+      // collisions: one stable snapshot for the whole frame (previous
+      // frame's stored poses), then every mover brakes / waits on it
+      if (step > 0) { collStats.cars = 0; collStats.buses = 0; collStats.veh = 0; collStats.person = 0; collStats.bld = 0; buildCollisionSnapshot(); }
       updateCars(step);
       updatePeople(step);
       updateBuses(step);
+    },
+    // Vehicles currently stopped (v < 0.1) with their state, for the
+    // collision probe's deadlock hunt.
+    debugStuck() {
+      const out = [];
+      for (let i = 0; i < nCars; i++) {
+        const c = cars[i];
+        if (c.parked) continue;
+        const v = c.turn ? (c.turn.stepV != null ? c.turn.stepV : c.turn.v) : c.v;
+        if (v < 0.1) out.push({ kind: 'car', i, di: c.di, s: +c.s.toFixed(1),
+          turn: !!c.turn, waitT: +(c._waitT || 0).toFixed(1),
+          blocker: c._blocker ? (c._blocker.route ? 'bus:' + c._blocker.route.ref : 'car') : null,
+          x: c._x != null ? +c._x.toFixed(1) : null, y: c._y != null ? +c._y.toFixed(1) : null });
+      }
+      for (let i = 0; i < nBuses; i++) {
+        const b = buses[i];
+        if (b.v < 0.1 && !b.swing) out.push({ kind: 'bus', i, route: b.route.ref,
+          mode: b.route.mode, s: +b.s.toFixed(1), dir: b.dir, dwell: b.dwell || 0,
+          settle: !!b.settle, loopRun: !!b.loopRun, waitT: +(b._waitT || 0).toFixed(1),
+          blocker: b._blocker ? (b._blocker.route ? 'bus:' + b._blocker.route.ref : 'car') : null,
+          x: b._front ? +b._front.x.toFixed(1) : null, y: b._front ? +b._front.y.toFixed(1) : null });
+      }
+      return out;
+    },
+    // Snapshot entries within r of (x, y), for deadlock inspection.
+    debugNear(x, y, r) {
+      return collisionSnapshot
+        .filter((o) => (o.x - x) ** 2 + (o.y - y) ** 2 <= r * r)
+        .map((o) => ({ kind: o.kind, part: o.part || null,
+          ref: o.ref && o.ref.route ? 'bus:' + o.ref.route.ref : (o.ref && o.ref.di !== undefined ? 'car:' + o.ref.di : o.kind),
+          x: +o.x.toFixed(1), y: +o.y.toFixed(1),
+          fx: +o.fx.toFixed(2), fy: +o.fy.toFixed(2),
+          hl: o.hl, hw: o.hw, v: +o.v.toFixed(2) }));
+    },
+    // Deepest same-direction car-car overlap right now, with state.
+    debugWorstCarPair() {
+      const carsOnly = collisionSnapshot.filter((o) => o.kind === 'car');
+      let best = null;
+      for (let i = 0; i < carsOnly.length; i++) {
+        for (let j = i + 1; j < carsOnly.length; j++) {
+          const a = carsOnly[i], b = carsOnly[j];
+          if ((a.fx * b.fx + a.fy * b.fy) <= 0.5) continue;
+          const dx = b.x - a.x, dy = b.y - a.y;
+          if (dx * dx + dy * dy > 900) continue;
+          // separation along the centre line (negative = overlap)
+          const d = Math.hypot(dx, dy);
+          const ux = dx / (d || 1), uy = dy / (d || 1);
+          const ea = a.hl * Math.abs(a.fx * ux + a.fy * uy) + a.hw * Math.abs(-a.fy * ux + a.fx * uy);
+          const eb = b.hl * Math.abs(b.fx * ux + b.fy * uy) + b.hw * Math.abs(-b.fy * ux + b.fx * uy);
+          const gap = d - ea - eb;
+          if (gap < 0 && (!best || gap < best.gap)) best = { gap: +gap.toFixed(2), a: a.ref, b: b.ref };
+        }
+      }
+      if (!best) return null;
+      const desc = (c) => ({ i: c._cid, parked: !!c.parked, di: c.di, dir: c.dir, s: +(c.s || 0).toFixed(1),
+        turn: !!c.turn, v: +((c.turn ? c.turn.v : c.v) || 0).toFixed(2),
+        speed: c.speed, waitT: +(c._waitT || 0).toFixed(1),
+        x: c._x != null ? +c._x.toFixed(1) : null, y: c._y != null ? +c._y.toFixed(1) : null,
+        fx: c._fx != null ? +c._fx.toFixed(2) : null, fy: c._fy != null ? +c._fy.toFixed(2) : null, hl: c.hl });
+      return { gap: best.gap, a: desc(best.a), b: desc(best.b) };
+    },
+    // Building look-ahead scan for a pose, for deadlock inspection.
+    debugBuildingScan(x, y, fx, fy, hl, hw, reach) {
+      const rx = fy, ry = -fx;
+      const hits = [];
+      for (let d = 0; d <= (reach || 12); d += 1) {
+        const cx = x + fx * (hl + d), cy = y + fy * (hl + d);
+        const c = pointInBuilding(cx, cy), r = pointInBuilding(cx + rx * hw, cy + ry * hw),
+          l = pointInBuilding(cx - rx * hw, cy - ry * hw);
+        if (c || r || l) hits.push({ d, cx: +cx.toFixed(1), cy: +cy.toFixed(1), c, r, l });
+      }
+      return hits;
+    },
+    // Collision diagnostics: snapshot size, capped movers last frame, and
+    // the worst SAT separation between vehicle boxes right now (negative =
+    // the boxes overlap). Used by the headless collision probe.
+    debugCollisions() {
+      const veh = collisionSnapshot.filter((o) => o.kind !== 'person');
+      // SAT separation: on each of the 4 box axes, the gap between the two
+      // projected intervals; the pair separation is the largest such gap
+      // (negative on every axis => overlap, value = deepest penetration)
+      const axes = (a) => [[a.fx, a.fy], [-a.fy, a.fx]];
+      const proj = (o, ax, ay) => {
+        const c = o.x * ax + o.y * ay;
+        const e = o.hl * Math.abs(o.fx * ax + o.fy * ay) +
+                  o.hw * Math.abs(-o.fy * ax + o.fx * ay);
+        return [c - e, c + e];
+      };
+      let worst = Infinity, worstPair = null, overlaps = 0;
+      const kinds = {};
+      const keyOf = (a, b) => {
+        const pair = [a.kind, b.kind].sort().join('-');
+        const sameDir = (a.fx * b.fx + a.fy * b.fy) > 0.5;
+        return pair + (sameDir ? ':sameDir' : ':oncoming');
+      };
+      for (let i = 0; i < veh.length; i++) {
+        for (let j = i + 1; j < veh.length; j++) {
+          const a = veh[i], b = veh[j];
+          if (a.ref === b.ref) continue;
+          const dx = b.x - a.x, dy = b.y - a.y;
+          if (dx * dx + dy * dy > 1600) continue;
+          let sep = -Infinity, pen = Infinity;
+          for (const [ax, ay] of axes(a).concat(axes(b))) {
+            const pa = proj(a, ax, ay), pb = proj(b, ax, ay);
+            const g = Math.max(pb[0] - pa[1], pa[0] - pb[1]);
+            if (g > sep) sep = g;
+            if (g < 0) pen = Math.min(pen, -g);
+          }
+          const val = sep >= 0 ? sep : -pen;
+          if (val < worst) {
+            worst = val;
+            worstPair = { a: a.kind + (a.part ? ':' + a.part : '') + '@' + a.x.toFixed(1) + ',' + a.y.toFixed(1),
+                          b: b.kind + (b.part ? ':' + b.part : '') + '@' + b.x.toFixed(1) + ',' + b.y.toFixed(1) };
+          }
+          if (sep < 0) { overlaps++; kinds[keyOf(a, b)] = (kinds[keyOf(a, b)] || 0) + 1; }
+        }
+      }
+      return {
+        snapshot: collisionSnapshot.length,
+        cappedCars: collStats.cars, cappedBuses: collStats.buses,
+        why: { veh: collStats.veh, person: collStats.person, bld: collStats.bld },
+        minVehicleGap: worst === Infinity ? null : +worst.toFixed(2),
+        overlaps, kinds, worstPair,
+      };
     },
     // Test hook: rendered pose (x, y, z, yaw) + state of every bus and car,
     // used by the smooth-turn probes in .shots/h/ (no gameplay meaning).
