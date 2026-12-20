@@ -1,7 +1,6 @@
 // Pajura 3D — vizualizer three.js pentru cartierul Pajura (București).
 // Date: web/scene.json (format din tasks/01-data.md). Fără build step, ES modules.
 import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { Line2 } from 'three/addons/lines/Line2.js';
 import { LineGeometry } from 'three/addons/lines/LineGeometry.js';
@@ -15,6 +14,7 @@ import { createWalkMode } from './walk.js';
 import { buildDetailedBuildings } from './detail.js';
 import { buildBlockFacades, isBlockOfFlats } from './facades.js';
 import { createSurfaces } from './textures.js';
+import { createFlyCamera } from './flycam.js';
 
 window.__pajBooted = true;
 
@@ -89,6 +89,10 @@ let pointerDirty = false;
 let lastPickAt = 0;
 const pointerPx = { x: 0, y: 0 };
 let downInfo = null;
+// vectori temporari refolosiți (vederi, zbor, umbre) — nu aloca în buclă
+const _lookTmp = new THREE.Vector3();
+const _flyDir = new THREE.Vector3();
+const _focusPt = new THREE.Vector3();
 
 // ------------------------------------------------------------------ palete
 
@@ -497,17 +501,15 @@ function setupThree() {
     composer.addPass(new OutputPass());
   }
 
-  controls = new OrbitControls(camera, canvasEl);
-  controls.enableDamping = true;
-  controls.dampingFactor = 0.08;
-  controls.screenSpacePanning = false;
-  controls.minDistance = 25;
-  controls.maxDistance = 6000;
-  controls.maxPolarAngle = Math.PI * 0.49;
-  controls.rotateSpeed = 0.55;
-  controls.zoomToCursor = true;
-  controls.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
-  controls.touches = { ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_ROTATE };
+  // cameră liberă „ca în Unreal Engine" (flycam.js): privirea se rotește în
+  // loc (drag stânga), WASD + Q/E zboară în direcția privirii, rotița împinge
+  // înainte/înapoi. Fără punct fix de lookAt. Limitele de zbor se setează
+  // după computeWorldBounds() (setBounds).
+  controls = createFlyCamera(THREE, camera, canvasEl, {
+    minY: 1.2,
+    maxY: 3000,
+    onInput: () => { flight = null; }, // orice input oprime zborul căutare
+  });
 
   resize();
   new ResizeObserver(resize).observe(sceneEl);
@@ -935,8 +937,9 @@ function applyNight() {
     sunLight.intensity = 0.5;
     sunLight.castShadow = false;
     // direcția luminii lunii (fără umbre, deci fără snapping de texeli)
-    sunLight.position.copy(MOON_DIR).multiplyScalar(1500).add(controls.target);
-    sunLight.target.position.copy(controls.target);
+    const f = viewFocus(_focusPt);
+    sunLight.position.copy(MOON_DIR).multiplyScalar(1500).add(f);
+    sunLight.target.position.copy(f);
     sunLight.target.updateMatrixWorld();
     fillLight.visible = false;
     scene.fog.color.set('#0c1119');
@@ -974,10 +977,10 @@ function applyNight() {
 }
 
 // Umbra soarelă follow-ează privirea: camera ortografică acoperă un pătrat
-// centrat pe ținta controalelor, cu lățimea adaptată la distanță (zoom).
-// Ținta se snapped-ează în baza luminii (r/u perpendiculari pe direcția spre
-// soare), ca mapa de umbre să alunece exact pe texeli când se pan-ează —
-// altfel umbra „alunecă" între texeli.
+// centrat pe punctul din fața camerei (viewFocus), cu lățimea adaptată la
+// distanță. Punctul se snapped-ează în baza luminii (r/u perpendiculari pe
+// direcția spre soare), ca mapa de umbre să alunece exact pe texeli când se
+// mișcă camera — altfel umbra „alunecă" între texeli.
 const _shadowF = new THREE.Vector3();
 const _shadowR = new THREE.Vector3();
 const _shadowU = new THREE.Vector3();
@@ -986,15 +989,26 @@ const _WORLD_UP = new THREE.Vector3(0, 1, 0);
 // garantează un needsUpdate la primul cadru
 const _shadowPrevPos = new THREE.Vector3(Infinity, Infinity, Infinity);
 
+// Punctul urmărit de umbre: în mod pieton — avatarul; în camera liberă —
+// punctul din fața camerei (flycam.focusPoint: solul privit sau o distanță
+// fixă în față).
+function viewFocus(out) {
+  if (walkActive && walk) {
+    const p = walk.getAvatarPos();
+    return out.set(p.x, p.y + 1.2, p.z);
+  }
+  return controls.focusPoint(out);
+}
+
 function updateSunShadow() {
   if (!sunLight.castShadow) return;
-  const dist = camera.position.distanceTo(controls.target);
+  const t = viewFocus(_focusPt);
+  const dist = camera.position.distanceTo(t);
   const span = THREE.MathUtils.clamp(dist * 1.2, 700, 5600);
   const texel = span / sunLight.shadow.mapSize.x;
   _shadowF.copy(SUN_DIR);
   _shadowR.crossVectors(_shadowF, _WORLD_UP).normalize();
   _shadowU.crossVectors(_shadowR, _shadowF);
-  const t = controls.target;
   const a = t.dot(_shadowR), b = t.dot(_shadowU), cAx = t.dot(_shadowF);
   const sa = Math.round(a / texel) * texel;
   const sb = Math.round(b / texel) * texel;
@@ -1258,20 +1272,9 @@ function setupCompass() {
   btn.addEventListener('click', () => {
     if (!camera || !controls) return;
     flight = null;
-    // Se păstrează poziția, distanța și înclinația; doar azimutul se
-    // rotește spre nord (-Z). hv minim evită degenerarea la privit în jos.
-    const dist = camera.position.distanceTo(controls.target);
-    if (dist < 1e-6) return;
-    const vy = (controls.target.y - camera.position.y) / dist;
-    const hv = Math.max(
-      Math.hypot(controls.target.x - camera.position.x,
-                 controls.target.z - camera.position.z) / dist,
-      0.02);
-    controls.target.set(camera.position.x,
-                        camera.position.y + vy * dist,
-                        camera.position.z - hv * dist);
-    camera.lookAt(controls.target);
-    controls.update();
+    // se păstrează poziția și înclinația; privirea se rotește lin spre
+    // nord (-Z), pe drumul cel mai scurt
+    controls.faceNorth();
   });
 }
 
@@ -1406,27 +1409,41 @@ function entryTarget(e) {
   };
 }
 
+// Zbor lin (1,2 s) către un loc: camera păstrează azimutul privirii curente,
+// înclinația se limitează la 31°…64° (ca la vechea OrbitControls) și se
+// oprește la `dist` metri de țintă, privind-o. Se animează poziția + unghiurile
+// camerei (yaw pe drumul scurt), fără punct de lookAt.
 function flyTo(pos, radius) {
   const dist = THREE.MathUtils.clamp(radius * 2.6 + 90, 150, 1100);
-  const dir = camera.position.clone().sub(controls.target);
-  if (dir.lengthSq() < 1e-9) dir.set(0.35, 0.75, 0.85);
-  dir.normalize();
-  const el = Math.asin(THREE.MathUtils.clamp(dir.y, -1, 1));
+  const f = controls.forwardDir(_flyDir); // direcția privirii curente
+  // camera stă de partea opusă privirii (-f), pe axul orizontal al acesteia
+  const el = Math.asin(THREE.MathUtils.clamp(-f.y, -1, 1));
   const el2 = THREE.MathUtils.clamp(el, 0.55, 1.12);
-  const hz = Math.hypot(dir.x, dir.z) || 1;
+  const hz = Math.hypot(f.x, f.z) || 1;
   const nd = new THREE.Vector3(
-    (dir.x / hz) * Math.cos(el2),
+    (-f.x / hz) * Math.cos(el2),
     Math.sin(el2),
-    (dir.z / hz) * Math.cos(el2)
+    (-f.z / hz) * Math.cos(el2)
   );
+  const a = controls.anglesForDir(_lookTmp.copy(nd).negate());
   flight = {
     t: 0,
     dur: 1.2,
     p0: camera.position.clone(),
     p1: pos.clone().addScaledVector(nd, dist),
-    t0: controls.target.clone(),
-    t1: pos.clone(),
+    yaw0: controls.yaw,
+    pitch0: controls.pitch,
+    yaw1: a[0],
+    pitch1: a[1],
   };
+}
+
+// interpolare unghi pe drumul scurt (yaw wrap)
+function lerpAngle(a, b, t) {
+  let d = (b - a) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return a + d * t;
 }
 
 function activateSuggestion(i) {
@@ -1442,31 +1459,23 @@ function activateSuggestion(i) {
 
 // ------------------------------------------------------------------ bucla de desen
 
-function clampTarget() {
-  const t = controls.target;
-  t.x = THREE.MathUtils.clamp(t.x, world.minX - 600, world.maxX + 600);
-  t.z = THREE.MathUtils.clamp(t.z, world.minZ - 600, world.maxZ + 600);
-  t.y = THREE.MathUtils.clamp(t.y, 0, 250);
-}
-
 function tick() {
   const dt = Math.min(clock.getDelta(), 0.05);
   if (walkActive && walk) {
-    // mod pieton: avatarul și camera sunt conduse de walk.js; OrbitControls
-    // e oprit, dar ținta umbrelor rămâne lipită de avatar
+    // mod pieton: avatarul și camera sunt conduse de walk.js; flycam e oprit,
+    // iar ținta umbrelor rămâne lipită de avatar (viewFocus)
     walk.update(dt, clock.elapsedTime);
-    const p = walk.getAvatarPos();
-    controls.target.set(p.x, p.y + 1.2, p.z);
+  } else if (flight) {
+    // zbor căutare: poziția + unghiurile camerei se interpolează; flycam e
+    // oprit ca să nu se suprapună peste animație
+    flight.t += dt / flight.dur;
+    const k = easeInOutCubic(Math.min(flight.t, 1));
+    camera.position.lerpVectors(flight.p0, flight.p1, k);
+    controls.setAngles(lerpAngle(flight.yaw0, flight.yaw1, k),
+      THREE.MathUtils.lerp(flight.pitch0, flight.pitch1, k), true);
+    if (flight.t >= 1) flight = null;
   } else {
-    if (flight) {
-      flight.t += dt / flight.dur;
-      const k = easeInOutCubic(Math.min(flight.t, 1));
-      camera.position.lerpVectors(flight.p0, flight.p1, k);
-      controls.target.lerpVectors(flight.t0, flight.t1, k);
-      if (flight.t >= 1) flight = null;
-    }
-    controls.update();
-    if (!flight) clampTarget();
+    controls.update(dt);
   }
   updateCompass();
 
@@ -1571,10 +1580,8 @@ function frameInitialView() {
     dist = THREE.MathUtils.clamp(dist * k, 300, 6000);
     if (Math.abs(k - 1) < 0.005 && Math.abs(ndcCx) < 0.005 && Math.abs(ndcCy) < 0.005) break;
   }
-  controls.target.copy(target);
   camera.position.copy(target).addScaledVector(dir, dist);
-  camera.lookAt(target);
-  controls.update();
+  controls.lookAt(target);
 }
 
 // Vederea de pornire (fără hash): camera stă câțiva metri deasupra acoperișului
@@ -1609,9 +1616,7 @@ function applyStartView() {
   const roofH = Math.max(e9.h || 0, 5);
   // world: X = x, Z = -y (nordul e -Z); privirea către F4, la jumătatea înălțimii
   camera.position.set(ex + dx * off, roofH + 3.5, -(ey + dy * off));
-  controls.target.set(fx, Math.max(f4.h || 10, 4) * 0.5, -fy);
-  camera.lookAt(controls.target);
-  controls.update();
+  controls.lookAt(_lookTmp.set(fx, Math.max(f4.h || 10, 4) * 0.5, -fy));
   console.log('[paj] start view: above ' + (e9.name || 'E9') + ' (roof ' + roofH +
     ' m, camera y ' + (roofH + 3.5).toFixed(1) + ') towards ' + (f4.name || 'F4') +
     ', ' + L.toFixed(0) + ' m');
@@ -1626,9 +1631,7 @@ function placeStreetCam(px, pz, wx, wz, lat = 5) {
   wx /= L; wz /= L;
   const rx = -wz, rz = wx; // right of the view direction
   camera.position.set(px - wx * 45 + rx * lat, 3.8, pz - wz * 45 + rz * lat);
-  controls.target.set(px + wx * 60 + rx * 1, 1.8, pz + wz * 60 + rz * 1);
-  camera.lookAt(controls.target);
-  controls.update();
+  controls.lookAt(_lookTmp.set(px + wx * 60 + rx * 1, 1.8, pz + wz * 60 + rz * 1));
 }
 
 // vedere la nivelul străzii, lângă stopul de troleibuz „Piața Pajura”,
@@ -1694,9 +1697,7 @@ function applyRouteView(ref) {
 function applyDriduView() {
   // world coords: X = x, Z = -y
   camera.position.set(414, 8, -286);
-  controls.target.set(384, 2, -254);
-  camera.lookAt(controls.target);
-  controls.update();
+  controls.lookAt(_lookTmp.set(384, 2, -254));
   console.log('[paj] dridu view: de la nord-est spre intersecția Dridu/Pajurei și pavilion');
 }
 
@@ -1752,13 +1753,10 @@ function applyPajurei24View() {
   camera.fov = 62;
   camera.updateProjectionMatrix();
   camera.position.set(camX, 2.5, -camY);
-  // ținta la y 0.4, nu 2: cu o privire perfect orizontală polarul camerei
-  // atinge limita controls.maxPolarAngle (0.49π) și OrbitControls o taie,
-  // ridicând ochii de la 2.5 m la ~3.9 m; la 60 m distanță y 0.4 ține
-  // polarul sub limită (înclinare de ~2° în jos, invizibil pe cadrul final).
-  controls.target.set(camX + dx * 60, 0.4, -(camY + dy * 60));
-  camera.lookAt(controls.target);
-  controls.update();
+  // ținta la y 0.4, nu 2: privirea se înclină ~2° în jos, ca la vechea
+  // OrbitControls (cadrul de comparație cu fotografia rămâne același); flycam
+  // nu mai taie unghiul polar, unghiul iese exact din geometry
+  controls.lookAt(_lookTmp.set(camX + dx * 60, 0.4, -(camY + dy * 60)));
   console.log('[paj] pajurei24 view: pe Strada Pajurei la (' + camX.toFixed(1) + ', ' +
     camY.toFixed(1) + '), privire spre est (' + dx.toFixed(2) + ', ' + dy.toFixed(2) + ')');
 }
@@ -1847,7 +1845,7 @@ function setupPointerHandlers() {
 
 // ------------------------------------------------------------------ mod pieton
 
-// Comută între camera liberă (OrbitControls) și mod pieton (avatar third-person
+// Comută între camera liberă (flycam.js) și mod pieton (avatar third-person
 // din walk.js). La întoarcerea în camera liberă, privirea zboară lângă avatar,
 // pe direcția dinspre care se uite camera din mod pieton.
 function setWalkMode(on) {
@@ -1878,18 +1876,17 @@ function setWalkMode(on) {
     hoverPick = null;
     infoCard.hidden = true;
   } else {
-    // camera fly revine lângă avatar: ținta = avatarul, camera la ~55 m
-    // orizontal și ~40 m deasupra, pe direcția curentă a privirii
+    // camera fly revine lângă avatar: privirea = avatarul, camera la ~55 m
+    // orizontal și ~40 m deasupra, pe direcția dinspre care se uite acum
     const p = walk.getAvatarPos();
-    controls.target.set(p.x, p.y + 1.2, p.z);
-    const d = camera.position.clone().sub(controls.target);
+    const focus = _lookTmp.set(p.x, p.y + 1.2, p.z);
+    const d = camera.position.clone().sub(focus);
     d.y = 0;
     if (d.lengthSq() < 1e-4) d.set(0, 0, 1);
     d.normalize();
-    camera.position.copy(controls.target).addScaledVector(d, 55);
-    camera.position.y = controls.target.y + 40;
-    camera.lookAt(controls.target);
-    controls.update();
+    camera.position.copy(focus).addScaledVector(d, 55);
+    camera.position.y = focus.y + 40;
+    controls.lookAt(focus);
   }
   updateCursor();
   renderer.shadowMap.needsUpdate = true;
@@ -2035,6 +2032,12 @@ async function buildWorld() {
 
   setupThree();
   computeWorldBounds();
+  // spațiu de zbor: conturul cartierului + o marjă lată (vederile de ansamblu
+  // pot sta la ~2,5 km de el); sus până la 3000 m, jos dect sub stradă
+  controls.setBounds({
+    minX: world.minX - 3000, maxX: world.maxX + 3000,
+    minZ: world.minZ - 3000, maxZ: world.maxZ + 3000,
+  });
   addGroundAndDistrict();
 
   setProgress(0.06, 'Se construiesc clădirile…');
