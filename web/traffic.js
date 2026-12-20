@@ -2705,6 +2705,11 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       stops: [],
       stopInfo: [], // 22c: parallel { s, name, mode, p } per stops entry
       loopS: -1, // arc length of a terminal loop's start, -1 = none
+      loopPt: null, // raw vertex the loop ring starts/ends at (scene coords)
+      headPt: [t.pts[0][0], t.pts[0][1]], // raw first / last vertices
+      tailPt: [t.pts[t.pts.length - 1][0], t.pts[t.pts.length - 1][1]],
+      headLoop: null, // donor route whose tail ring starts at this route's head
+      tailLoop: null, // donor route whose tail ring starts at this route's tail
     };
     // right-hand lane offset per vertex: trolleybuses drive on their own side
     // of the road, one lane right of the centre line (w/4, clamped); trams
@@ -2764,12 +2769,45 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           const d2 = qx * qx + qy * qy;
           if (d2 < bestD) { bestD = d2; bestS = path.cum[i] + Math.sqrt(L2) * u; }
         }
-        if (bestS >= 0 && bestS < path.len - 10) route.loopS = bestS;
+        if (bestS >= 0 && bestS < path.len - 10) {
+          route.loopS = bestS;
+          route.loopPt = [raw[k][0], raw[k][1]];
+        }
       }
     }
     routes.push(route);
   }
-
+  // Borrowed terminal loops (trolleybus 86 Dridu -> Arena): the ring around
+  // the retail complex is listed in the data only in the Arena -> Dridu
+  // polyline, so the return direction's route has no loopS of its own and
+  // its buses took the U-turn swing at the junction instead of driving
+  // the ring counter-clockwise. A route whose head (or tail) coincides
+  // with a same-line donor's loop start borrows the donor's ring as a
+  // detour at that end: arriving at the junction it drives the ring
+  // forward (same direction as the donor), then leaves on its own route.
+  // Heading continuity is required so a borrowed ring can never force a
+  // sharp entry flip.
+  for (const r of routes) {
+    if (r.loopS >= 0) continue;
+    for (const d of routes) {
+      if (d === r || d.loopS < 0 || !d.loopPt ||
+          d.mode !== r.mode || d.ref !== r.ref) continue;
+      const seg = segAt(d.path, d.loopS, 0);
+      const ddx = d.path.segDX[seg], ddy = d.path.segDY[seg];
+      const near = (p) => Math.hypot(p[0] - d.loopPt[0], p[1] - d.loopPt[1]) < 2;
+      // head: arriving bus travels -segDX[0] (dir = -1) into the junction
+      if (!r.headLoop && near(r.headPt) &&
+          (-r.path.segDX[0]) * ddx + (-r.path.segDY[0]) * ddy > 0.5) {
+        r.headLoop = d;
+      }
+      // tail: arriving bus travels +segDX[n-2] (dir = +1) into the junction
+      const n = r.path.n;
+      if (!r.tailLoop && near(r.tailPt) &&
+          r.path.segDX[n - 2] * ddx + r.path.segDY[n - 2] * ddy > 0.5) {
+        r.tailLoop = d;
+      }
+    }
+  }
   const buses = [];
   for (const r of routes) {
     // ~one vehicle per 300 m of route in EACH direction, each on its own side
@@ -2788,6 +2826,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           // spawn at the curvature-limit speed for the spawn point
           v: spd * Math.min(1, r.lim[segAt(r.path, s0, 0)] || 1),
           seg: 0, dwell: 0,
+          loopRun: null, // borrowed terminal-loop detour {donor, s, seg, atHead}
           avatarHold: false, // 22f: walk-mode avatar boarding/alighting — freeze the dwell
           served: new Float64Array(r.stops.length).fill(-99),
           // 22c: stop holds + boarding/alighting state
@@ -3162,6 +3201,16 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     };
   }
 
+  // Borrowed terminal loop: drive the donor route's ring forward from its
+  // loop start to its end, then resume this bus's own route through the
+  // settle blend (the ring end heading is antiparallel to the approach
+  // leg, i.e. back along this bus's route). `atHead` = the junction is
+  // this route's s=0 end, else its s=len end.
+  function startLoopRun(b, donor, atHead) {
+    b.loopRun = { donor, s: 0, seg: 0, atHead };
+    b.s = atHead ? 0 : b.route.path.len;
+  }
+
   function updateBusSwing(b, dt) {
     const sw = b.swing;
     sw.phi += (BUS_TURN_V / sw.R) * dt;
@@ -3187,7 +3236,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   // Terminus stop: loop route, stop within 40 m of the loop start or of a
   // path end. Longer dwell (60-90 s) + higher hard cap (90 s).
   function stopIsTerminus(r, j) {
-    if (r.loopS < 0) return false;
+    // a borrowed-loop route's end stops are termini too (loopS stays -1)
+    if (r.loopS < 0 && !r.headLoop && !r.tailLoop) return false;
     const s = r.stops[j];
     return Math.abs(s - r.loopS) < 40 || s < 40 || s > r.path.len - 40;
   }
@@ -3316,6 +3366,34 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         }
       } else if (b.swing) {
         updateBusSwing(b, dt);
+      } else if (b.loopRun) {
+        // borrowed terminal loop: drive the donor ring forward, curvature-
+        // limited, braking into its end; then resume own route via settle
+        const lr = b.loopRun, d = lr.donor;
+        const li = segAt(d.path, d.loopS + lr.s, lr.seg);
+        lr.seg = li;
+        const distEnd = d.path.len - (d.loopS + lr.s);
+        const slow = distEnd < 12 ? 0.4 + 0.6 * Math.max(distEnd, 0) / 12 : 1;
+        const vT = b.speed * Math.min(slow, d.lim[li] || 1);
+        const dv = vT - b.v;
+        const acc = dv < 0 ? 4.5 : 1.4;
+        b.v += Math.max(-acc * dt, Math.min(acc * dt, dv));
+        lr.s += b.v * dt;
+        if (lr.s >= d.path.len - d.loopS) {
+          const dn = d.path.n, seg = posAt(d.path, d.path.len, 0, _P);
+          const lat = d.laneOffs[dn - 1];
+          b.dir = lr.atHead ? 1 : -1;
+          b.s = lr.atHead ? 0.5 : r.path.len - 0.5;
+          b.seg = 0;
+          b.settle = {
+            traveled: 0,
+            px: _P.x + d.path.segDY[seg] * lat,
+            py: _P.y - d.path.segDX[seg] * lat,
+            y: d.baseYs[dn - 1],
+            hx: d.path.segDX[seg], hy: d.path.segDY[seg],
+          };
+          b.loopRun = null;
+        }
       } else if (b.settle) {
         // settle: blend from the arc end onto the polyline lane
         const st = b.settle;
@@ -3399,17 +3477,40 @@ export function createTraffic(THREE, scene, data, opts = {}) {
             b.dir = -1;
             b.s = r.loopS;
             b.seg = 0;
+          } else if (r.tailLoop) {
+            startLoopRun(b, r.tailLoop, false);
           } else {
             startBusSwing(b, 1);
           }
         } else if (b.s <= 0) {
-          startBusSwing(b, 0);
+          if (r.headLoop) {
+            startLoopRun(b, r.headLoop, true);
+          } else {
+            startBusSwing(b, 0);
+          }
         }
       }
 
       // ---- front-section state: position, heading, speed along heading
       let fpx, fpy, fY, fyaw, vF;
-      if (b.swing) {
+      if (b.loopRun) {
+        // render from the donor ring, forward along the donor path
+        const d = b.loopRun.donor;
+        const seg = posAt(d.path, d.loopS + b.loopRun.s, b.loopRun.seg, _P);
+        b.loopRun.seg = seg;
+        const s1 = seg + 1 < d.path.n - 1 ? seg + 1 : seg;
+        let dx = d.path.segDX[seg] + (d.path.segDX[s1] - d.path.segDX[seg]) * _P.t;
+        let dy = d.path.segDY[seg] + (d.path.segDY[s1] - d.path.segDY[seg]) * _P.t;
+        const il = 1 / (Math.hypot(dx, dy) || 1);
+        dx *= il; dy *= il;
+        fyaw = pathYaw(d.path, seg, _P.t, 1);
+        const yA = d.baseYs[seg], yB = d.baseYs[seg + 1];
+        const wy = yA + (yB - yA) * _P.t;
+        const latA = d.laneOffs[seg], latB = d.laneOffs[seg + 1];
+        const lat = latA + (latB - latA) * _P.t;
+        fpx = _P.x + dy * lat; fpy = _P.y - dx * lat; fY = wy + 0.02;
+        vF = b.v;
+      } else if (b.swing) {
         // render from the U-turn arc
         const sw = b.swing;
         const phi = Math.min(sw.phi, Math.PI);
@@ -4511,6 +4612,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         grab(b.mesh, b.mi, 'bus', i, {
           dir: b.dir, s: b.s, mode: b.route.mode, route: b.route.ref,
           loopS: b.route.loopS >= 0 ? +b.route.loopS.toFixed(1) : null,
+          headLoop: !!b.route.headLoop, tailLoop: !!b.route.tailLoop,
+          loopRun: b.loopRun ? +b.loopRun.s.toFixed(1) : null,
           swing: b.swing ? b.swing.phi : null,
           settle: b.settle ? b.settle.traveled : null,
         });
