@@ -423,30 +423,47 @@ export function buildDetailedBuildings(THREE, buildings, opts = {}) {
         triUp(bDet, [a[0], y, -a[1]], [b[0], y, -b[1]], [c[0], y, -c[1]], colTop, bi);
       }
     }
-    // --- parapet pe exteriorul inelului (pornește puțin sub tabolă, ca să
-    // nu se vadă fâșia dintre vârful zidului și acoperiș)
+    // --- parapet pe exteriorul inelului: un perete cu grosime 0,28 m.
+    // Fața exterioară și cea interioară NU mai stau pe același plan (ca
+    // înainte, când se duceau în z-fighting); interiorul e trasat spre
+    // interior cu 0,28 m, exact unde se termină banda superioară, iar baza
+    // e la nivelul tabolei, fără suprapunere pe vârful zidului.
     const ph = 0.65;
-    const yb = y - 0.08;
     const ringCCW = signedArea2(ring) >= 0;
+    // normalele spre exterior pe fiecare muchie (lume: X=x, Z=-y)
+    const nrm = [];
+    for (let k = 0; k < ring.length; k++) {
+      const p = ring[k], q = ring[(k + 1) % ring.length];
+      const L = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1e-6;
+      let nx = (q[1] - p[1]) / L, nz = (q[0] - p[0]) / L; // (dy,-dx) in date -> (dy, dx) in lume
+      if (!ringCCW) { nx = -nx; nz = -nz; }
+      nrm.push([nx, nz]);
+    }
+    // colțuri inset miter: intersecția planurilor muchiilor trasate spre
+    // interior cu 0,28 m, ca fața interioară și banda superioară să se
+    // întâlnească exact la colțuri (ca la consola pavilionului)
+    const TH = 0.28;
+    const insetPt = ring.map((p, k) => {
+      const n1 = nrm[(k - 1 + ring.length) % ring.length], n2 = nrm[k];
+      const dot = n1[0] * n2[0] + n1[1] * n2[1];
+      const t = Math.min(TH / Math.max(0.3, 1 + dot), TH * 2.2);
+      return [p[0] - (n1[0] + n2[0]) * t, -p[1] - (n1[1] + n2[1]) * t];
+    });
     for (let k = 0; k < ring.length; k++) {
       const p = ring[k], q = ring[(k + 1) % ring.length];
       const L = Math.hypot(q[0] - p[0], q[1] - p[1]);
       if (L < 0.1) continue;
-      const dx = (q[0] - p[0]) / L, dy = (q[1] - p[1]) / L;
-      // normala spre exterior: (dy,-dx) in date (x,y); in lume (dy, dx)
-      let nx = dy, nz = dx;
-      if (!ringCCW) { nx = -nx; nz = -nz; }
-      const a = [p[0], yb, -p[1]], b = [q[0], yb, -q[1]];
+      const [nx, nz] = nrm[k];
+      const a = [p[0], y, -p[1]], b = [q[0], y, -q[1]];
+      const aIn = [insetPt[k][0], y, insetPt[k][1]];
+      const bIn = [insetPt[(k + 1) % ring.length][0], y, insetPt[(k + 1) % ring.length][1]];
       // față exterioară
       quad(bDet, a, b, [b[0], y + ph, b[2]], [a[0], y + ph, a[2]], [nx, 0, nz], colPar, bi);
-      // zona superioară (0,28 m spre interior)
-      const ix = -nx * 0.28, iz = -nz * 0.28;
-      triUp(bDet, [a[0], y + ph, a[2]], [b[0], y + ph, b[2]], [b[0] + ix, y + ph, b[2] + iz], colPar, bi);
-      triUp(bDet, [a[0], y + ph, a[2]], [b[0] + ix, y + ph, b[2] + iz], [a[0] + ix, y + ph, a[2] + iz], colPar, bi);
-      // față interioară (vedere din acoperiș), verticală, pe planul zidului
-      quad(bDet,
-        [p[0], y, -p[1]], [q[0], y, -q[1]], [q[0], y + ph, -q[1]], [p[0], y + ph, -p[1]],
-        [-nx, 0, -nz], colPar, bi);
+      // zona superioară, între muchie și colțurile inset
+      triUp(bDet, [a[0], y + ph, a[2]], [b[0], y + ph, b[2]], [bIn[0], y + ph, bIn[2]], colPar, bi);
+      triUp(bDet, [a[0], y + ph, a[2]], [bIn[0], y + ph, bIn[2]], [aIn[0], y + ph, aIn[2]], colPar, bi);
+      // față interioară (vedere din acoperiș), pe planul colțului inset
+      quad(bDet, aIn, bIn, [bIn[0], y + ph, bIn[2]], [aIn[0], y + ph, aIn[2]], [-nx, 0, -nz], colPar, bi);
     }
     // --- cubic lift, la ~3 m înăuntru de cea mai lungă latură
     if (withLift) {
@@ -1051,7 +1068,7 @@ export function buildDetailedBuildings(THREE, buildings, opts = {}) {
         roofColRaw, wallColRaw, seed, hip);
     } else {
       // acoperiș plat + parapet (+ cubic lift la blocuri înalte)
-      flatRoof(ring, holes, y1 + 0.02, i,
+      flatRoof(ring, holes, y1, i,
         colorOf('#b9b4a8', 0.95 + 0.1 * h2(seed, 41)),
         detCol, isBlock && levels >= 3, seed);
     }

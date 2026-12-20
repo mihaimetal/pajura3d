@@ -525,23 +525,39 @@ export function buildBlockFacades(THREE, buildings, opts = {}) {
         }
       }
       const ph = 0.7;
-      const yb = y1 - 0.08;
       const ringCCW = signedArea2(ring) >= 0;
+      // outward normals per edge (world: X=x, Z=-y)
+      const nrm = [];
+      for (let k = 0; k < ring.length; k++) {
+        const p = ring[k], q = ring[(k + 1) % ring.length];
+        const L = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1e-6;
+        let nx = (q[1] - p[1]) / L, nz = (q[0] - p[0]) / L;
+        if (!ringCCW) { nx = -nx; nz = -nz; }
+        nrm.push([nx, nz]);
+      }
+      // mitered inset corners: intersection of the edge planes pushed
+      // 0.28 m inward, so the inner face and top strip meet at corners
+      const TH = 0.28;
+      const insetPt = ring.map((p, k) => {
+        const n1 = nrm[(k - 1 + ring.length) % ring.length], n2 = nrm[k];
+        const dot = n1[0] * n2[0] + n1[1] * n2[1];
+        const t = Math.min(TH / Math.max(0.3, 1 + dot), TH * 2.2);
+        return [p[0] - (n1[0] + n2[0]) * t, -p[1] - (n1[1] + n2[1]) * t];
+      });
       for (let k = 0; k < ring.length; k++) {
         const p = ring[k], q = ring[(k + 1) % ring.length];
         const L = Math.hypot(q[0] - p[0], q[1] - p[1]);
         if (L < 0.1) continue;
-        const dx = (q[0] - p[0]) / L, dy = (q[1] - p[1]) / L;
-        let nx = dy, nz = dx;
-        if (!ringCCW) { nx = -nx; nz = -nz; }
-        const a = [p[0], yb, -p[1]], b = [q[0], yb, -q[1]];
+        const [nx, nz] = nrm[k];
+        const a = [p[0], y1, -p[1]], b = [q[0], y1, -q[1]];
+        const aIn = [insetPt[k][0], y1, insetPt[k][1]];
+        const bIn = [insetPt[(k + 1) % ring.length][0], y1, insetPt[(k + 1) % ring.length][1]];
         quad(bDet, a, b, [b[0], y1 + ph, b[2]], [a[0], y1 + ph, a[2]], [nx, 0, nz], colPar, bi, null);
-        const ix = -nx * 0.28, iz = -nz * 0.28;
-        triUp(bDet, [a[0], y1 + ph, a[2]], [b[0], y1 + ph, b[2]], [b[0] + ix, y1 + ph, b[2] + iz], colPar, bi);
-        triUp(bDet, [a[0], y1 + ph, a[2]], [b[0] + ix, y1 + ph, b[2] + iz], [a[0] + ix, y1 + ph, a[2] + iz], colPar, bi);
-        quad(bDet,
-          [p[0], y1, -p[1]], [q[0], y1, -q[1]], [q[0], y1 + ph, -q[1]], [p[0], y1 + ph, -p[1]],
-          [-nx, 0, -nz], colPar, bi, null);
+        triUp(bDet, [a[0], y1 + ph, a[2]], [b[0], y1 + ph, b[2]], [bIn[0], y1 + ph, bIn[2]], colPar, bi);
+        triUp(bDet, [a[0], y1 + ph, a[2]], [bIn[0], y1 + ph, bIn[2]], [aIn[0], y1 + ph, aIn[2]], colPar, bi);
+        // inner face on the inset plane, so outer and inner faces no
+        // longer share a plane (they z-fought over the full ph)
+        quad(bDet, aIn, bIn, [bIn[0], y1 + ph, bIn[2]], [aIn[0], y1 + ph, aIn[2]], [-nx, 0, -nz], colPar, bi, null);
       }
       if (withLift) {
         let cx = 0, cz = 0;
