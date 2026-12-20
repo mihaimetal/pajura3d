@@ -245,7 +245,9 @@ export function createAudio(opts = {}) {
 
   function makeVoice(kind) {
     const gain = ctx.createGain(); gain.gain.value = 0;
-    const pan = makePanner(0, 1, 0, kind === 'car' ? 5 : 8);
+    // Trolleybuses share the car refDistance: at 8 m the inverse-distance
+    // panner made them ~60% louder than cars at the same distance.
+    const pan = makePanner(0, 1, 0, kind === 'trolleybus' || kind === 'car' ? 5 : 8);
     gain.connect(pan); pan.connect(master);
     const v = { kind, gain, pan, oscs: [], noiseGain: null, noiseFilter: null, lastClackTravel: 0, prevTravel: 0 };
     const addOsc = (type, freq, g) => {
@@ -264,9 +266,11 @@ export function createAudio(opts = {}) {
     if (kind === 'car') {
       addOsc('sawtooth', 85, 0.5); addOsc('triangle', 170, 0.35); addNoise(700, 0.5);
     } else if (kind === 'trolleybus') {
-      // electric hum: harmonics, plus a hiss of the overhead wire
-      addOsc('sawtooth', 50, 0.55); addOsc('sine', 100, 0.5); addOsc('sine', 150, 0.25);
-      addNoise(2600, 0.12, 'bandpass');
+      // electric hum: harmonics, plus a hiss of the overhead wire. Quieter
+      // than the other voices: the three harmonics peak together, so their
+      // gains must sum well below the car/tram voices.
+      addOsc('sawtooth', 42, 0.35); addOsc('sine', 84, 0.3); addOsc('sine', 126, 0.15);
+      addNoise(2000, 0.06, 'bandpass');
     } else if (kind === 'tram') {
       addOsc('sawtooth', 48, 0.5); addOsc('sine', 96, 0.45); addNoise(900, 0.4);
     } else { // bus
@@ -297,13 +301,15 @@ export function createAudio(opts = {}) {
       v.oscs[1].o.frequency.setTargetAtTime(base * 2 * doppler, ctx.currentTime, 0.08);
       if (v.noiseFilter) v.noiseFilter.frequency.setTargetAtTime(500 + (src.v || 0) * 60, ctx.currentTime, 0.1);
     } else if (src.kind === 'trolleybus') {
-      // hum persists at a stop, swells when pulling away
-      level = 0.05 + speedF * 0.28;
-      v.oscs[0].o.frequency.setTargetAtTime(50 * doppler, ctx.currentTime, 0.08);
-      v.oscs[1].o.frequency.setTargetAtTime(100 * doppler, ctx.currentTime, 0.08);
-      v.oscs[2].o.frequency.setTargetAtTime(150 * doppler, ctx.currentTime, 0.08);
-      if (v.noiseFilter) v.noiseFilter.frequency.setTargetAtTime(2400 + (src.v || 0) * 40, ctx.currentTime, 0.1);
-      if (v.noiseGain) v.noiseGain.gain.setTargetAtTime(0.06 + speedF * 0.1, ctx.currentTime, 0.1);
+      // Electric motor: near-silent at a stop, pitch and level rise with
+      // speed (was a fixed 50 Hz hum at full level even standing still).
+      level = 0.015 + Math.pow(speedF, 1.2) * 0.2;
+      const base = 42 + (src.v || 0) * 4;
+      v.oscs[0].o.frequency.setTargetAtTime(base * doppler, ctx.currentTime, 0.08);
+      v.oscs[1].o.frequency.setTargetAtTime(base * 2 * doppler, ctx.currentTime, 0.08);
+      v.oscs[2].o.frequency.setTargetAtTime(base * 3 * doppler, ctx.currentTime, 0.08);
+      if (v.noiseFilter) v.noiseFilter.frequency.setTargetAtTime(2000 + (src.v || 0) * 30, ctx.currentTime, 0.1);
+      if (v.noiseGain) v.noiseGain.gain.setTargetAtTime(0.02 + speedF * 0.05, ctx.currentTime, 0.1);
     } else if (src.kind === 'tram') {
       level = 0.05 + speedF * 0.3;
       v.oscs[0].o.frequency.setTargetAtTime(48 * doppler, ctx.currentTime, 0.08);
