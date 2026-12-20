@@ -180,6 +180,17 @@ function addVehicle(group, x, z, v, tint, opts = {}) {
   trim.castShadow = true;
   group.add(trim);
 
+  if (v.glass && v.glassMaterial) {
+    const glass = new THREE.InstancedMesh(v.glass, v.glassMaterial, 1);
+    glass.setMatrixAt(0, IDENT);
+    glass.renderOrder = 3;
+    group.add(glass);
+  }
+  if (v.interior && v.interiorMaterial) {
+    const interior = new THREE.InstancedMesh(v.interior, v.interiorMaterial, 1);
+    interior.setMatrixAt(0, IDENT);
+    group.add(interior);
+  }
   if (opts.lod) {
     const lp = new THREE.InstancedMesh(v.lodPaint, v.material, 1);
     lp.setMatrixAt(0, IDENT);

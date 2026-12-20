@@ -794,7 +794,27 @@ export function createWalkMode(opts) {
       updateBoardHit();
     }
     const phase = ride ? ride.phase : null;
-    if (phase !== 'ride') {
+    if (phase === 'ride') {
+      // aboard: stand the avatar inside the cabin, 1.4 m ahead of the
+      // interior camera (see the camera block below), facing travel
+      const info = traffic && traffic.vehicleInfo
+        ? traffic.vehicleInfo(ride.vehicle) : null;
+      if (info) {
+        // RotationY(yaw) maps local +Z to world (-sin yaw, cos yaw)
+        const fx = -Math.sin(info.yaw), fz = Math.cos(info.yaw); // world forward
+        // stand in the aisle gap between seat rows (1.5 and 2.85 m)
+        x = info.pos[0] + fx * 2.1;
+        z = -info.pos[1] + fz * 2.1;
+        yaw = info.yaw;
+        // cabin floor is ~0.92 m above the road surface the avatar
+        // would otherwise stand on
+        y += (groundY(x, z) + 0.92 - y) * (1 - Math.exp(-14 * dt));
+        root.visible = true;
+        root.position.set(x, y, z);
+        root.rotation.y = yaw;
+      }
+      animMove = 0;
+    } else if (phase !== 'ride') {
       // ground: smooth towards the sampled surface Y (avatar visible while
       // walking / boarding / alighting; hidden while riding)
       const gy = groundY(x, z);
@@ -816,27 +836,36 @@ export function createWalkMode(opts) {
     snapNext = false;
     if (camera) {
       if (phase === 'ride' || phase === 'alight') {
-        // 22f: chase the vehicle from behind/side — orbitYaw is the camera
-        // angle around it; the base angle tracks the vehicle heading (turns
-        // and the 86 loop direction flip swing the camera behind it) while
-        // a drag offset is preserved. The chase view also covers the alight
-        // step-off, so the camera stays on the held bus until the avatar is
-        // on the pavement (orbitYaw then stops changing: the bus is held).
         const info = traffic && traffic.vehicleInfo
           ? traffic.vehicleInfo(ride.vehicle) : null;
         if (info) {
           const vx = info.pos[0], vz = -info.pos[1];
           const vy = groundY(vx, vz);
-          let dY = info.yaw - ride.yawRef;
-          while (dY > Math.PI) dY -= 2 * Math.PI;
-          while (dY < -Math.PI) dY += 2 * Math.PI;
-          orbitYaw += dY;
-          ride.yawRef = info.yaw;
-          camWant.set(vx + Math.sin(orbitYaw) * 14, vy + 5,
-            vz + Math.cos(orbitYaw) * 14);
-          lookWant.set(vx, vy + 1.5, vz);
-          camera.position.lerp(camWant, k);
-          lookTarget.lerp(lookWant, k);
+          if (phase === 'ride') {
+            // interior 3rd person: camera in the front cabin behind the
+            // avatar (local z +0.2, avatar at +1.6 m), looking forward
+            // through the cabin and windscreen — snap rigidly to the
+            // vehicle so turns never clip through the bodywork. The
+            // bellows (z -2..-0.8) is behind the camera, not in view.
+            // RotationY(yaw) maps local +Z to world (-sin yaw, cos yaw)
+            const fx = -Math.sin(info.yaw), fz = Math.cos(info.yaw);
+            camWant.set(vx + fx * 0.2, vy + 2.35, vz + fz * 0.2);
+            lookWant.set(vx + fx * 6, vy + 2.20, vz + fz * 6);
+            camera.position.copy(camWant);
+            lookTarget.copy(lookWant);
+            ride.yawRef = info.yaw;
+          } else {
+            let dY = info.yaw - ride.yawRef;
+            while (dY > Math.PI) dY -= 2 * Math.PI;
+            while (dY < -Math.PI) dY += 2 * Math.PI;
+            orbitYaw += dY;
+            ride.yawRef = info.yaw;
+            camWant.set(vx + Math.sin(orbitYaw) * 14, vy + 5,
+              vz + Math.cos(orbitYaw) * 14);
+            lookWant.set(vx, vy + 1.5, vz);
+            camera.position.lerp(camWant, k);
+            lookTarget.lerp(lookWant, k);
+          }
           camera.lookAt(lookTarget);
         }
       } else {

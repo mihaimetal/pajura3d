@@ -203,9 +203,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   const STOP_HOLD_OFF = 6.0;    // m: hold point past the stop's arc position
   const STOP_BRAKE_A = 3.0;     // m/s^2: braking profile vT = sqrt(2*a*d)
   const STOP_BRAKE_D = 30.0;    // m: braking-profile window ahead of the hold
+  const MAX_STOP_DWELL = 10.0;  // s: hard ceiling for every stop hold
   const SERVED_GUARD_T = 95;    // s: a just-served stop is not re-targeted;
-                                // > max dwell + extension (90.5) so a
-                                // clamped terminus hold can never re-trigger
+                                // > max dwell so a clamped hold can never
+                                // re-trigger while the bus is still on it
   const BOARD_WALK_V = 1.3;     // m/s: step to / from a bus door
   const BOARD_FADE_T = 0.4;     // s: shrink / grow at a bus door
   const WAITER_REFILL_T = 10;   // s: cadence of the stop-waiter refill pass
@@ -2974,12 +2975,16 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     trim: splitGeomZ(trolMod.trim, BUS_SPLIT_Z),
     stripe: splitGeomZ(trolMod.stripe, BUS_SPLIT_Z),
     doors: splitGeomZ(trolMod.doors, BUS_SPLIT_Z),
+    glass: splitGeomZ(trolMod.glass, BUS_SPLIT_Z),
+    interior: splitGeomZ(trolMod.interior, BUS_SPLIT_Z),
   };
   const tramSplit = {
     paint: splitGeomZ(tramMod.paint, BUS_SPLIT_Z),
     trim: splitGeomZ(tramMod.trim, BUS_SPLIT_Z),
     stripe: splitGeomZ(tramMod.stripe, BUS_SPLIT_Z),
     doors: splitGeomZ(tramMod.doors, BUS_SPLIT_Z),
+    glass: splitGeomZ(tramMod.glass, BUS_SPLIT_Z),
+    interior: splitGeomZ(tramMod.interior, BUS_SPLIT_Z),
   };
   // Front meshes use the split FRONT halves only; the rear halves are drawn
   // separately (below) with trailer kinematics. Using the unsplit geometry
@@ -3010,6 +3015,25 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     'traffic-trams-trims-rear', true);
   const tramStripeR = mkBusMesh(tramSplit.stripe.rear, tramMod.material, nTram,
     'traffic-trams-stripes-rear', true);
+  // glazing + interior: glass is transparent (renderOrder above opaque so
+  // the interior behind it blends in; depthWrite off in the material)
+  const trolGlass = mkBusMesh(trolSplit.glass.front, trolMod.glassMaterial, nTrol,
+    'traffic-trolleybus-glass', false);
+  const trolGlassR = mkBusMesh(trolSplit.glass.rear, trolMod.glassMaterial, nTrol,
+    'traffic-trolleybus-glass-rear', false);
+  const trolInt = mkBusMesh(trolSplit.interior.front, trolMod.interiorMaterial, nTrol,
+    'traffic-trolleybus-interior', true);
+  const trolIntR = mkBusMesh(trolSplit.interior.rear, trolMod.interiorMaterial, nTrol,
+    'traffic-trolleybus-interior-rear', true);
+  const tramGlass = mkBusMesh(tramSplit.glass.front, tramMod.glassMaterial, nTram,
+    'traffic-tram-glass', false);
+  const tramGlassR = mkBusMesh(tramSplit.glass.rear, tramMod.glassMaterial, nTram,
+    'traffic-tram-glass-rear', false);
+  const tramInt = mkBusMesh(tramSplit.interior.front, tramMod.interiorMaterial, nTram,
+    'traffic-tram-interior', true);
+  const tramIntR = mkBusMesh(tramSplit.interior.rear, tramMod.interiorMaterial, nTram,
+    'traffic-tram-interior-rear', true);
+  for (const g of [trolGlass, trolGlassR, tramGlass, tramGlassR]) g.renderOrder = 3;
   // 24: doors — ONE instance per vehicle (all of its leaves live in the
   // geometry, tagged aSlide; the shader slides them apart by the per-
   // instance aOpen, 0..1). Front-section leaves ride the front matrix,
@@ -3053,6 +3077,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         b.rearMesh = tramPaintR; b.rearTrimMesh = tramTrimR;
         b.rearStripeMesh = tramStripeR;
         b.doorMesh = tramDoorF; b.doorMeshR = tramDoorR;
+        b.glassMesh = tramGlass; b.glassMeshR = tramGlassR;
+        b.intMesh = tramInt; b.intMeshR = tramIntR;
         _col.set(b.color);
         tramStripe.setColorAt(b.mi, _col);
         tramStripeR.setColorAt(b.mi, _col);
@@ -3064,6 +3090,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         b.rearMesh = trolPaintR; b.rearTrimMesh = trolTrimR;
         b.rearStripeMesh = trolStripeR;
         b.doorMesh = trolDoorF; b.doorMeshR = trolDoorR;
+        b.glassMesh = trolGlass; b.glassMeshR = trolGlassR;
+        b.intMesh = trolInt; b.intMeshR = trolIntR;
       }
       const key = b.route.mode + ':' + b.route.ref;
       let d = displayMeshes.get(key);
@@ -3266,7 +3294,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
 
   // ---- 22c: stop-hold helpers ------------------------------------------
   // Terminus stop: loop route, stop within 40 m of the loop start or of a
-  // path end. Longer dwell (60-90 s) + higher hard cap (90 s).
+  // path end. Slightly longer dwell (8-10 s, still <= MAX_STOP_DWELL).
   function stopIsTerminus(r, j) {
     // a borrowed-loop route's end stops are termini too (loopS stays -1)
     if (r.loopS < 0 && !r.headLoop && !r.tailLoop) return false;
@@ -3288,12 +3316,14 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     return n;
   }
 
-  // Base dwell at hold entry: terminus 60-90 s, 15 + 3 s per waiter (cap
-  // 25 s), 8 s with no waiters. Hard caps (40 / 90) applied at hold entry.
+  // Base dwell at hold entry: every stop is at most MAX_STOP_DWELL (10 s) —
+  // termini 8-10 s, otherwise 6 s + 2 s per nearby waiter, capped at 10 s.
+  // (Avatar boarding/alighting freezes the dwell via avatarHold, so a
+  // player on the step can still board/alight even though the base is short.)
   function stopDwell(r, j) {
-    if (stopIsTerminus(r, j)) return 60 + rng() * 30;
+    if (stopIsTerminus(r, j)) return 8 + rng() * 2;
     const n = countWaitersAt(r.stopInfo[j].p);
-    return n > 0 ? Math.min(15 + 3 * n, 25) : 8;
+    return Math.min(MAX_STOP_DWELL, 6 + 2 * n);
   }
 
   // Any boarder/alighter of bus b still in motion? The dwell is extended
@@ -3386,7 +3416,9 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           if (b.dwell <= 0) {
             // 22c: extend the dwell in 0.5 s steps while a boarder/alighter
             // of this bus is still in motion, never past the hard cap
-            if (b.stopIdx != null && simTime - b.holdT0 < b.dwellCap &&
+            // (leave room for the 0.5 s step itself, so the total hold
+            // can never exceed MAX_STOP_DWELL)
+            if (b.stopIdx != null && simTime - b.holdT0 < b.dwellCap - 0.5 &&
                 stopBusy(b)) {
               b.dwell = 0.5;
             } else {
@@ -3442,18 +3474,19 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         const distEnd = b.dir === 1 ? r.path.len - b.s : b.s;
         const slow = distEnd < 12 ? 0.4 + 0.6 * Math.max(distEnd, 0) / 12 : 1;
         let vT = b.speed * Math.min(slow, r.lim[li] || 1);
-        // 22c: target the next stop ahead — spec formula: SMALLEST
-        // r.stops[j] with (r.stops[j] - b.s) * b.dir > 0. r.stops is in
+        // 22c: target the NEAREST stop ahead — the candidate whose hold
+        // point is closest in the direction of travel (smallest dj).
+        // Picking the smallest r.stops[j] instead worked for dir=+1 but
+        // for dir=-1 selected the FARTHEST stop ahead, skipping every
+        // intermediate stop on the return leg. r.stops is in
         // scene.json order (NOT ascending), so every entry is scanned;
-        // for dir=1 that is the nearest stop ahead, for dir=-1 the
-        // smallest s value ahead (the route's far stop — e.g. the s=0
-        // cluster of 86-B, which only a dir=-1 bus can reach). served[]
-        // only guards re-triggering. A stop stays a candidate until its
-        // hold point (STOP_HOLD_OFF past the stop) is overshot by at most
-        // 1 m, so a bus that creeps past it still gets vT = 0, brakes to
-        // v < 0.05 and snaps instead of cruising on; brake into it with
-        // the profile vT <= sqrt(2 * a * dist) inside the STOP_BRAKE_D
-        // window, vT = 0 once the hold point is reached/overshot.
+        // served[] only guards re-triggering. A stop stays a candidate
+        // until its hold point (STOP_HOLD_OFF past the stop) is overshot
+        // by at most 1 m, so a bus that creeps past it still gets vT = 0,
+        // brakes to v < 0.05 and snaps instead of cruising on; brake
+        // into it with the profile vT <= sqrt(2 * a * dist) inside the
+        // STOP_BRAKE_D window, vT = 0 once the hold point is
+        // reached/overshot.
         let holdJ = -1, holdS = 0, holdD = Infinity;
         for (let j = 0; j < r.stops.length; j++) {
           if (simTime - b.served[j] <= SERVED_GUARD_T) continue;
@@ -3461,7 +3494,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
                                        0.5), r.path.len - 0.5);
           const dj = (hj - b.s) * b.dir;
           if (dj <= -1) continue; // hold point >1 m behind: not a candidate
-          if (holdJ < 0 || r.stops[j] < r.stops[holdJ]) {
+          if (holdJ < 0 || dj < holdD) {
             holdJ = j; holdS = hj; holdD = dj;
           }
         }
@@ -3480,8 +3513,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           b.stopIdx = holdJ;
           b.holdS = holdS;
           b.holdT0 = simTime;
-          const term = stopIsTerminus(r, holdJ);
-          b.dwellCap = term ? 90 : 40;
+          b.dwellCap = MAX_STOP_DWELL;
           b.dwell = Math.min(stopDwell(r, holdJ), b.dwellCap);
           b.served[holdJ] = simTime;
           b.holds[holdJ]++;
@@ -3652,6 +3684,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       _m.setPosition(fpx, fY, -fpy);
       b.mesh.setMatrixAt(b.mi, _m);
       b.trimMesh.setMatrixAt(b.mi, _m);
+      if (b.glassMesh) b.glassMesh.setMatrixAt(b.mi, _m);
+      if (b.intMesh) b.intMesh.setMatrixAt(b.mi, _m);
       // 24: front doors ride the front-section matrix; the slide itself is
       // the shader's aOpen term (per-instance attribute, written below)
       if (b.doorMesh) {
@@ -3666,6 +3700,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       _m2.setPosition(rcx, fY, -rcy);
       if (b.rearMesh) b.rearMesh.setMatrixAt(b.mi, _m2);
       if (b.rearTrimMesh) b.rearTrimMesh.setMatrixAt(b.mi, _m2);
+      if (b.glassMeshR) b.glassMeshR.setMatrixAt(b.mi, _m2);
+      if (b.intMeshR) b.intMeshR.setMatrixAt(b.mi, _m2);
       if (b.rearStripeMesh) b.rearStripeMesh.setMatrixAt(b.mi, _m2);
       if (b.doorMeshR) {
         b.doorMeshR.setMatrixAt(b.mi, _m2);
@@ -3695,6 +3731,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     tramPaintR.instanceMatrix.needsUpdate = true;
     tramTrimR.instanceMatrix.needsUpdate = true;
     tramStripeR.instanceMatrix.needsUpdate = true;
+    for (const g of [trolGlass, trolGlassR, trolInt, trolIntR,
+                     tramGlass, tramGlassR, tramInt, tramIntR]) {
+      g.instanceMatrix.needsUpdate = true;
+    }
     if (busHeadMesh) busHeadMesh.instanceMatrix.needsUpdate = true;
     if (busTailMesh) busTailMesh.instanceMatrix.needsUpdate = true;
     if (beamMesh) beamMesh.instanceMatrix.needsUpdate = true;
@@ -4723,6 +4763,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         const b = buses[i];
         grab(b.mesh, b.mi, 'bus', i, {
           dir: b.dir, s: b.s, mode: b.route.mode, route: b.route.ref,
+          dwell: +b.dwell.toFixed(2), holding: b.dwell > 0 && b.stopIdx != null,
+          stopIdx: b.stopIdx,
           loopS: b.route.loopS >= 0 ? +b.route.loopS.toFixed(1) : null,
           headLoop: !!b.route.headLoop, tailLoop: !!b.route.tailLoop,
           loopRun: b.loopRun ? +b.loopRun.s.toFixed(1) : null,

@@ -468,7 +468,8 @@ function buildTransit(THREE, kind, lod) {
   // troleibuz: Bucharest green body (+ white stripe); bus/tram: white body,
   // stripe tinted per instance by traffic.js
   const bodyCol = trol ? '#2e7d4f' : '#ffffff';
-  const paint = [], trim = [];
+  const paint = [], trim = [], glass = [], interior = [];
+  const GLASS_COL = '#b9d6e2'; // pale tint; the glass material adds transparency
 
   // door openings: the window band and livery stripe are cut into segments
   // around each door so the dark door frame reads as a real opening once the
@@ -486,25 +487,45 @@ function buildTransit(THREE, kind, lod) {
   };
   const section = (z0, z1, withFront) => {
     const len = z1 - z0, cz = (z0 + z1) / 2;
-    paint.push(partBox(THREE, W - 0.06, 1.65, len, 0, 1.875, cz, bodyCol));
+    // Hollow cabin: thin side/end/header panels instead of a solid body
+    // box, so the glass window band (below) and the open doors look into
+    // a real interior (floor + seats) instead of solid paint. Exterior
+    // silhouette is unchanged — the panels sit on the same outer planes.
+    for (const sx of [1, -1]) {
+      paint.push(partBox(THREE, 0.06, 0.70, len, sx * (W / 2 - 0.03), 1.40, cz, bodyCol)); // lower side
+      paint.push(partBox(THREE, 0.06, 0.25, len, sx * (W / 2 - 0.03), 2.575, cz, bodyCol)); // header above glass
+    }
+    // outer end face only (front of the front section / rear of the rear
+    // section) — the inner ends stay open so the cabins connect through
+    // the bellows instead of being walled off from each other
+    paint.push(partBox(THREE, W - 0.12, 0.70, 0.06, 0, 1.40,
+      withFront ? z1 - 0.03 : z0 + 0.03, bodyCol));
     trim.push(partBox(THREE, W, 0.60, len, 0, 0.75, cz, '#31353b'));       // skirt
     for (const [a, b] of zSegs(z0 + 0.3, z1 - 0.3)) {                      // window band
-      trim.push(partBox(THREE, W + 0.02, 0.70, b - a, 0, 2.10, (a + b) / 2, '#232a33'));
+      glass.push(partBox(THREE, W + 0.02, 0.70, b - a, 0, 2.10, (a + b) / 2, GLASS_COL));
     }
     trim.push(partBox(THREE, W - 0.10, 0.14, len - 0.2, 0, 2.77, cz, '#c9ced3')); // roof
+    // interior: floor, ceiling, transverse seat rows (skip door zones)
+    interior.push(partBox(THREE, W - 0.24, 0.08, len - 0.10, 0, 0.88, cz, '#c8cdd2'));
+    interior.push(partBox(THREE, W - 0.24, 0.06, len - 0.10, 0, 2.68, cz, '#e8eaec'));
+    for (let z = z0 + 0.95; z <= z1 - 0.95; z += 1.35) {
+      if (doorZ.some((dz) => Math.abs(z - dz) < 0.85)) continue;
+      interior.push(partBox(THREE, W - 0.5, 0.18, 0.42, 0, 1.15, z, '#46689a'));    // cushion
+      interior.push(partBox(THREE, W - 0.5, 0.70, 0.12, 0, 1.75, z - 0.30, '#3c5f8c')); // backrest (top into the glass band)
+    }
   };
   section(-0.8, 9.0, true);
   section(-9.0, -2.0, false);
 
-  // front face: windscreen, grille, bumper, headlights
-  trim.push(partBox(THREE, W - 0.20, 1.10, 0.10, 0, 1.95, 8.98, '#232a33'));
+  // front face: windscreen (glass), grille, bumper, headlights
+  glass.push(partBox(THREE, W - 0.20, 1.10, 0.10, 0, 1.95, 8.98, GLASS_COL));
   trim.push(partBox(THREE, 1.10, 0.16, 0.06, 0, 1.22, 8.99, '#1b1e22'));
   trim.push(partBox(THREE, W - 0.04, 0.34, 0.30, 0, 0.62, 8.95, '#23262a'));
   for (const sx of [1, -1]) {
     trim.push(partBox(THREE, 0.42, 0.14, 0.08, sx * 0.88, 0.98, 8.99, '#e9ecdf'));
   }
-  // rear face: window, bumper, vertical tail-light stacks
-  trim.push(partBox(THREE, W - 0.30, 0.80, 0.10, 0, 2.05, -8.98, '#232a33'));
+  // rear face: window (glass), bumper, vertical tail-light stacks
+  glass.push(partBox(THREE, W - 0.30, 0.80, 0.10, 0, 2.05, -8.98, GLASS_COL));
   trim.push(partBox(THREE, W - 0.04, 0.34, 0.30, 0, 0.62, -8.95, '#23262a'));
   for (const sx of [1, -1]) {
     trim.push(partBox(THREE, 0.30, 0.40, 0.08, sx * 0.95, 1.05, -8.99, '#b3271e'));
@@ -541,7 +562,7 @@ function buildTransit(THREE, kind, lod) {
         sx * (W / 2 + 0.005), 1.62, z, '#22262b'), 0));
       for (const half of [1, -1]) {
         doors.push(tagSlide(partBox(THREE, 0.050, 1.74, 0.60,
-          sx * (W / 2 + 0.02), 1.62, z + half * 0.31, '#39444e'), half));
+          sx * (W / 2 + 0.02), 1.62, z + half * 0.31, '#8fb0c2'), half));
         if (!lod) {
           // white edge seal on the meeting edge — the pair reads as the
           // centre divider when the doors are closed
@@ -607,8 +628,12 @@ function buildTransit(THREE, kind, lod) {
     kind,
     paint: mergeParts(paint),
     trim: mergeParts(trim),
+    glass: mergeParts(glass),
+    interior: mergeParts(interior),
     lodPaint: lodV ? lodV.paint : null,
     lodTrim: lodV ? lodV.trim : null,
+    lodGlass: lodV ? lodV.glass : null,
+    lodInterior: lodV ? lodV.interior : null,
     stripe,
     head, tail,
     doors: mergeParts(doors),
@@ -881,7 +906,7 @@ export function createModels(THREE) {
   // direction, baked by buildTransit) + per-INSTANCE aOpen (0..1, driven by
   // traffic.js): each leaf slides along the body z by aSlide * aOpen * 0.68.
   const doorMat = track(new THREE.MeshStandardMaterial({
-    vertexColors: true, roughness: 0.5, metalness: 0.15, envMapIntensity: 0.7,
+    vertexColors: true, roughness: 0.15, metalness: 0.10, envMapIntensity: 1.3,
   }));
   doorMat.onBeforeCompile = (shader) => {
     shader.vertexShader = 'attribute float aSlide;\nattribute float aOpen;\n' +
@@ -890,6 +915,20 @@ export function createModels(THREE) {
         'transformed.z += aSlide * aOpen * 0.68;\n');
   };
   doorMat.customProgramCacheKey = () => 'paj-bus-doors-v1';
+  // transit glazing: transparent, glassy, see-through to the interior.
+  // DoubleSide so it reads from inside the cabin too; depthWrite off so
+  // the interior behind the far pane is not culled by the near pane.
+  const glassMat = track(new THREE.MeshPhysicalMaterial({
+    vertexColors: true, transparent: true, opacity: 0.28, roughness: 0.06,
+    metalness: 0.0, envMapIntensity: 1.6, side: THREE.DoubleSide,
+    depthWrite: false,
+  }));
+  // transit interior: self-lit lift so seats/floor read from inside the
+  // cabin (the body panels block the sun, leaving busMat interiors black)
+  const interiorMat = track(new THREE.MeshStandardMaterial({
+    vertexColors: true, roughness: 0.9, metalness: 0.0,
+    emissive: '#ffffff', emissiveIntensity: 0.35,
+  }));
   const lampHead = track(new THREE.MeshBasicMaterial({ color: '#ffe9b8', toneMapped: false }));
   const lampTail = track(new THREE.MeshBasicMaterial({ color: '#ff5030', toneMapped: false }));
 
@@ -956,6 +995,8 @@ export function createModels(THREE) {
       const v = buildTransit(THREE, kind, false);
       v.material = busMat;
       v.doorMaterial = doorMat;
+      v.glassMaterial = glassMat;
+      v.interiorMaterial = interiorMat;
       v.display = routeDisplay('86');
       transitCache.set(kind, v);
     }
