@@ -106,7 +106,7 @@ OVERRIDE_FIELDS = ("levels", "h", "minH", "name", "type", "addr", "roof", "colou
 # reserved overrides.json keys that are not building ids: "transitLoops"
 # maps a route ref to the way ids ("w<id>") closing the route's terminus
 # loop by hand, in driving order (see apply_transit_loops).
-RESERVED_OVERRIDE_KEYS = ("transitLoops",)
+RESERVED_OVERRIDE_KEYS = ("transitLoops", "extraAreas")
 
 
 # --------------------------------------------------------------------------
@@ -1182,6 +1182,15 @@ def build_scene(elements, extra_elements=None, overrides=None):
                 continue
             bid = ("r%d" % rid) if not multi else ("r%d_%d" % (rid, i))
             buildings.append(make_building(bid, ring, per_ring[i], fallback_tags, area))
+
+    # hand-surveyed areas with no OSM polygon (data/overrides.json
+    # "extraAreas"), e.g. the parking forecourt in front of the retail
+    # pavilion on Strada Pajurei, whose bays are generated procedurally in
+    # web/traffic.js. Added before the size sort so ordering is preserved.
+    for ea in (overrides or {}).get("extraAreas") or []:
+        ring = [[float(p[0]), float(p[1])] for p in ea.get("ring") or []]
+        if len(ring) >= 3 and ea.get("id") and ea.get("cat"):
+            areas.append(make_area(ea["id"], ea["cat"], {}, ring))
 
     # big land-use areas first
     areas.sort(key=lambda a: -abs(signed_area(a["ring"])))

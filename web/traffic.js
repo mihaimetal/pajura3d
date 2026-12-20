@@ -4380,9 +4380,38 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       dist <= nr.w / 2 + PAVE_INNER + PAVE_W;
   }
 
+  // Parking areas (OSM + hand-surveyed extraAreas, e.g. the pavilion
+  // forecourt on Strada Pajurei): no trees inside a lot, and street-row
+  // trees keep a margin clear of the lot edge so crowns don't hang over
+  // the bays. `margin` is a distance to the ring (0 = inside only).
+  const parkBB = [];
+  for (const a of (data.areas || [])) {
+    if (!a || a.cat !== 'parking' || !Array.isArray(a.ring) || a.ring.length < 3) continue;
+    parkBB.push(areaBB(a.ring));
+  }
+  function nearParking(x, y, margin) {
+    for (const g of parkBB) {
+      if (x < g.minX - margin || x > g.maxX + margin ||
+          y < g.minY - margin || y > g.maxY + margin) continue;
+      if (pointInRing(x, y, g.ring)) return true;
+      if (margin > 0) {
+        for (let i = 0; i < g.ring.length; i++) {
+          const a = g.ring[i], b = g.ring[(i + 1) % g.ring.length];
+          const dx = b[0] - a[0], dy = b[1] - a[1];
+          const L2 = dx * dx + dy * dy;
+          let t = L2 > 1e-12 ? ((x - a[0]) * dx + (y - a[1]) * dy) / L2 : 0;
+          t = Math.max(0, Math.min(1, t));
+          const px = a[0] + dx * t - x, py = a[1] + dy * t - y;
+          if (px * px + py * py < margin * margin) return true;
+        }
+      }
+    }
+    return false;
+  }
+
   // rows on the verge of residential / tertiary / secondary streets:
   // OUTSIDE the pavement strip (never planted in the sidewalk), >= 1.2 m
-  // clear of any building footprint
+  // clear of any building footprint, clear of parking lots
   for (const tr of treeRoads) {
     if (nTrees >= TREE_CAP) break;
     for (const sideSign of [1, -1]) {
@@ -4404,6 +4433,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         // nor inside / hard against a building fronting the street
         if (!clearOfBuildings(tx, ty, 1.2)) continue;
         if (inPavementStrip(tx, ty)) continue; // defensive: offset is already beyond the strip
+        if (nearParking(tx, ty, 2.0)) continue; // no trees on / beside parking lots
         if (nearPoint(crossPts, tx, ty, 7 * 7)) continue; // keep crossings clear
         if (nearPoint(stopPts, tx, ty, 9 * 9)) continue;  // keep stops clear
         const species = rng() < 0.12 ? 2 : (rng() < 0.45 ? 1 : 0);
@@ -4446,6 +4476,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       if (insideExtendedCarriageway(x, y, -1)) continue;
       if (!clearOfBuildings(x, y, 1.2)) continue;
       if (inPavementStrip(x, y)) continue; // never plant in the sidewalk
+      if (nearParking(x, y, 0)) continue; // never plant on a parking lot
       const species = a.cat === 'wood'
         ? (rng() < 0.5 ? 2 : (rng() < 0.5 ? 1 : 0))
         : (rng() < 0.15 ? 2 : (rng() < 0.5 ? 1 : 0));
@@ -4471,6 +4502,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       if (insideExtendedCarriageway(x, y, -1)) continue;
       if (!clearOfBuildings(x, y, 1.2)) continue;
       if (inPavementStrip(x, y)) continue; // never plant in the sidewalk
+      if (nearParking(x, y, 1.0)) continue; // never plant on / beside a parking lot
       // stand on the surface actually under the point: pavement strip of a
       // paved road, the containing area's ribbon, or the ground plane
       const ty = surfaceYAt(x, y);
@@ -4497,6 +4529,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     function spotOk(x, y) {
       if (insideExtendedCarriageway(x, y, -1)) return false;
       if (inPavementStrip(x, y)) return false; // never plant in the sidewalk
+      if (nearParking(x, y, 1.0)) return false; // never plant on / beside a parking lot
       if (!clearOfBuildings(x, y, 4)) return false;
       for (const e of entPts) {
         const dx = e[0] - x, dy = e[1] - y;
@@ -4579,6 +4612,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         if (sgn == null ||
             insideExtendedCarriageway(
               cx + dy * sgn * off, cy - dx * sgn * off, tr.roadIdx, dx, dy) ||
+            nearParking(cx + dy * sgn * off, cy - dx * sgn * off, 0.5) ||
             !clearOfBuildings(
               cx + dy * sgn * off, cy - dx * sgn * off, 0.4) ||
             !want(cx + dy * sgn * off, cy - dx * sgn * off,

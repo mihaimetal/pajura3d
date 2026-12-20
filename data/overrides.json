@@ -2,5 +2,13 @@
   "w162219173": {"levels": 9, "note": "Bl. D9, 9 etaje (local knowledge)"},
   "transitLoops": {
     "86": ["w23695025", "w472226192", "w451339936", "w451344352"]
-  }
+  },
+  "extraAreas": [
+    {
+      "id": "local-pajurei-pavilion-parking",
+      "cat": "parking",
+      "note": "Parking forecourt in front of the retail pavilion (w45515151) on Strada Pajurei: no OSM polygon; the perpendicular bays are generated procedurally in web/traffic.js. Bottom edge follows the pavilion north facade, top edge follows the south pavement of Strada Pajurei.",
+      "ring": [[362.5, 254.2], [410.0, 262.0], [415.2, 262.2], [415.2, 272.6], [377.5, 268.1], [370.4, 267.1], [362.5, 266.2]]
+    }
+  ]
 }
