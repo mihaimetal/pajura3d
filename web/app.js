@@ -1863,14 +1863,16 @@ function setWalkMode(on) {
 
   const btn = $('modeBtn');
   if (btn) {
-    const label = walkActive ? 'Mod pieton' : 'Cameră liberă';
+    // Iconița și eticheta arată destinația (modul după apăsare), nu modul
+    // curent; aria-pressed rămâne starea curentă.
+    const label = walkActive ? 'Cameră liberă' : 'Mod pieton';
     btn.title = label;
     btn.setAttribute('aria-label', label);
     btn.setAttribute('aria-pressed', String(walkActive));
     const cam = $('modeIconCam');
     const ped = $('modeIconWalk');
-    if (cam) cam.style.display = walkActive ? 'none' : '';
-    if (ped) ped.style.display = walkActive ? '' : 'none';
+    if (cam) cam.style.display = walkActive ? '' : 'none';
+    if (ped) ped.style.display = walkActive ? 'none' : '';
   }
 
   walk.setActive(walkActive);
