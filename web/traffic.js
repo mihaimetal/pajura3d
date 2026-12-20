@@ -198,6 +198,17 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   const ENTER_WALK_V = 1.6;    // m/s: step-off approach speed towards the door
   const ENTER_FADE_T = 0.9;    // s: shrink/grow duration at the door
   const ENTER_DWELL_T = 24.0;  // s: mean stay inside a building before leaving
+  // 22c: stop holds — the vehicle brakes into a hold point STOP_HOLD_OFF past
+  // each stop, doors open there, and waiters board / riders alight.
+  const STOP_HOLD_OFF = 6.0;    // m: hold point past the stop's arc position
+  const STOP_BRAKE_A = 3.0;     // m/s^2: braking profile vT = sqrt(2*a*d)
+  const STOP_BRAKE_D = 30.0;    // m: braking-profile window ahead of the hold
+  const SERVED_GUARD_T = 95;    // s: a just-served stop is not re-targeted;
+                                // > max dwell + extension (90.5) so a
+                                // clamped terminus hold can never re-trigger
+  const BOARD_WALK_V = 1.3;     // m/s: step to / from a bus door
+  const BOARD_FADE_T = 0.4;     // s: shrink / grow at a bus door
+  const WAITER_REFILL_T = 10;   // s: cadence of the stop-waiter refill pass
   const wireH = opts.wireHeight != null ? opts.wireHeight : BUS_WIRE_Y;
   const poleSpacing = opts.poleSpacing != null ? opts.poleSpacing : 30;
   const fakeTransit = opts.fakeTransit !== false;
@@ -1840,6 +1851,13 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     personPortalWSum += personPortalW[i];
   }
 
+  // 22c: wait slots — one per stop-waiter position created below. The
+  // periodic refill pass (updatePeople) converts a nearby ordinary walker
+  // into a waiter on a free slot: no person is created or destroyed, only
+  // converted, so the density stays stable.
+  const waitSlotGroups = [];
+  let refillT = 0; // accumulator for the waiter refill pass (~10 s cadence)
+
   {
     // People waiting at/near the stops: they stand on the pavement between
     // the kerb and the shelter, shifting in place. Without them the stops
@@ -1882,6 +1900,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       const sgn = nr ? Math.sign(nr.dx * pth.segDX[seg] + nr.dy * pth.segDY[seg]) || 1 : 1;
       const n = Math.min(2, left);
       left -= n;
+      const group = { stopP: s.p, slots: [] };
+      waitSlotGroups.push(group);
       for (let k = 0; k < n; k++) {
         const sBase = Math.min(Math.max(best.s + (k - (n - 1) / 2) * 2.2, 0.5), pth.len - 0.5);
         const off = sgn * ((best.item.w || 2) / 2 + 1.9); // pavement, in front of the shelter
@@ -1905,6 +1925,14 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           phase: rng() * Math.PI * 2,
           bobF: 1.0 + rng() * 0.8,
         });
+        // 22c: record the wait slot + bind it to this waiter
+        const wp = people[people.length - 1];
+        const slot = {
+          path: pth, s: s0, off, y: best.item.top + 0.02,
+          roadIdx: wp.roadIdx, group, occupant: wp,
+        };
+        wp.wslot = slot;
+        group.slots.push(slot);
       }
     }
   }
@@ -2102,7 +2130,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         // few paths pass close enough to a door for an errand to work)
         const pool = [];
         for (const q of people) {
-          if (!q.wait && !q.enter && q.errand == null && pathHasDoor.has(q.path))
+          if (!q.wait && !q.enter && q.errand == null && !q.riding &&
+              !q.board && !q.alight && pathHasDoor.has(q.path))
             pool.push(q);
         }
         // try up to 10 random pool members until one takes a door errand
@@ -2112,9 +2141,88 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         }
       }
     }
+    // 22c: waiter refill — every ~10 s, each stop group with fewer than two
+    // waiters adopts the nearest eligible ordinary walker within 30 m
+    // (conversion only: nobody is created or destroyed).
+    refillT += dt;
+    if (refillT >= WAITER_REFILL_T) {
+      refillT -= WAITER_REFILL_T;
+      for (const g of waitSlotGroups) {
+        let live = 0, free = null;
+        for (const sl of g.slots) {
+          if (sl.occupant) live++; else if (!free) free = sl;
+        }
+        if (live >= 2 || !free) continue;
+        // nearest eligible walker within 30 m of the stop
+        let best = null, bestD = 900;
+        for (const q of people) {
+          if (q.wait || q.enter || q.riding || q.board || q.alight) continue;
+          if (q.errand != null || q.wslot) continue;
+          const sg = posAt(q.path, q.s, q.seg, _P);
+          const qdx = q.path.segDX[sg], qdy = q.path.segDY[sg];
+          const wx = _P.x + qdy * q.off, wy = _P.y - qdx * q.off;
+          const d2 = (wx - g.stopP[0]) * (wx - g.stopP[0]) +
+                     (wy - g.stopP[1]) * (wy - g.stopP[1]);
+          if (d2 < bestD) { bestD = d2; best = q; }
+        }
+        if (!best) continue;
+        // convert: the walker stands in on the free slot of this stop
+        best.wait = true;
+        best.speed = 0;
+        best.roadIdx = free.roadIdx;
+        best.path = free.path;
+        best.s = free.s; best.s0 = free.s;
+        best.off = free.off; best.y = free.y;
+        best.seg = 0;
+        best.dir = rng() < 0.5 ? 1 : -1;
+        best.bobF = 1.0 + rng() * 0.8;
+        best.wslot = free;
+        free.occupant = best;
+      }
+    }
     for (let i = 0; i < nPeople; i++) {
       const p = people[i];
-      if (p.wait) {
+      if (p.board) {
+        // 22c boarding, mirroring p.enter: phase 0 walks straight from the
+        // current world position to the door at BOARD_WALK_V, phase 1
+        // shrinks AT the door, then the person rides hidden (p.riding).
+        const bd = p.board;
+        if (bd.phase === 0) {
+          bd.ta += dt;
+          if (bd.ta * BOARD_WALK_V >= bd.D) { bd.phase = 1; bd.tf = 0; }
+        } else {
+          bd.tf += dt / BOARD_FADE_T;
+          if (bd.tf >= 1) {
+            p.board = null;
+            p.riding = bd.b;
+            p.wait = false;
+            bd.b.passengers++;
+          }
+        }
+      } else if (p.alight) {
+        // 22c alighting: phase 0 grows AT the door, phase 1 walks to the
+        // stored home pavement point; on arrival the walk state is
+        // restored and the person walks on (p.riding stays until then).
+        const al = p.alight;
+        if (al.phase === 0) {
+          al.tf += dt / BOARD_FADE_T;
+          if (al.tf >= 1) { al.phase = 1; al.ta = 0; }
+        } else {
+          al.ta += dt;
+          if (al.ta * BOARD_WALK_V >= al.D) {
+            const h = al.home;
+            p.path = h.path; p.s = h.s; p.off = h.off; p.y = h.y;
+            p.seg = 0;
+            p.riding = null;
+            p.wait = false;
+            p.speed = 1.0 + rng() * 0.7; // normal walk speed
+            al.b.passengers--;
+            p.alight = null;
+          }
+        }
+      } else if (p.riding) {
+        // hidden aboard: no state motion; the render below scales to 0
+      } else if (p.wait) {
         // stand roughly in place, swaying a little
         p.s = p.s0 + Math.sin(simTime * p.bobF + p.phase) * 0.4;
       } else if (p.enter) {
@@ -2216,6 +2324,34 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       const yaw = Math.atan2(dx * p.dir, -dy * p.dir);
       let px = _P.x + rx, py = p.y, pz = -(_P.y + ry);
       let scale = 1, yawD = yaw;
+      if (p.board) {
+        // 22c: phase 0 steps to the door (facing it); phase 1 shrinks AT
+        // the door — the fade never happens mid-street.
+        const bd = p.board;
+        if (bd.phase === 0) {
+          const step = Math.min(bd.D, bd.ta * BOARD_WALK_V);
+          px = bd.wx0 + bd.ux * step;
+          pz = bd.wz0 + bd.uz * step;
+          yawD = Math.atan2(bd.ux, -bd.uz);
+        } else {
+          px = bd.x; pz = -bd.y;
+          scale = Math.max(0, 1 - bd.tf);
+        }
+      } else if (p.alight) {
+        // 22c: phase 0 grows AT the door; phase 1 walks door -> home.
+        const al = p.alight;
+        if (al.phase === 0) {
+          px = al.x; pz = -al.y;
+          scale = Math.min(1, al.tf);
+        } else {
+          const step = Math.min(al.D, al.ta * BOARD_WALK_V);
+          px = al.x + al.ux * step;
+          pz = -al.y + al.uz * step;
+          yawD = Math.atan2(al.ux, -al.uz);
+        }
+      } else if (p.riding) {
+        scale = 0; // hidden aboard the bus
+      }
       if (p.enter) {
         // Phase 0 steps off the footway towards the door (facing it); phase
         // 1 shrinks AT the door; phase 2 stays hidden inside; phase 3 grows
@@ -2524,6 +2660,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       lim: curvatureLimits(path, 0.5),
       speed: t.mode === 'tram' ? 8 : 9.5,
       stops: [],
+      stopInfo: [], // 22c: parallel { s, name, mode, p } per stops entry
       loopS: -1, // arc length of a terminal loop's start, -1 = none
     };
     // right-hand lane offset per vertex: trolleybuses drive on their own side
@@ -2551,7 +2688,12 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         const d2 = qx * qx + qy * qy;
         if (d2 < bestD) { bestD = d2; bestS = path.cum[i] + Math.sqrt(L2) * u; }
       }
-      if (bestD <= 30 * 30) route.stops.push(bestS);
+      // strict <: a stop exactly 30 m from every segment is NOT served (the
+      // old <= let phantom s=0 stops in from routes that merely pass near)
+      if (bestD < 30 * 30) {
+        route.stops.push(bestS);
+        route.stopInfo.push({ s: bestS, name: s.name, mode: s.mode, p: s.p });
+      }
     }
     // Terminal-loop detection (trolleybus 86 around the retail complex): if
     // the LAST vertex repeats an earlier one and the tail ring is long
@@ -2604,6 +2746,16 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           v: spd * Math.min(1, r.lim[segAt(r.path, s0, 0)] || 1),
           seg: 0, dwell: 0,
           served: new Float64Array(r.stops.length).fill(-99),
+          // 22c: stop holds + boarding/alighting state
+          passengers: 0,
+          holdS: null,   // arc position of the current hold point
+          stopIdx: null, // index into r.stops of the stop being served
+          dwellCap: 0,   // hard cap for the current dwell (extension bound)
+          holdT0: 0,     // simTime of the current hold entry
+          holds: new Int32Array(r.stops.length),
+          holdT: new Float64Array(r.stops.length).fill(-99),
+          doors: [[0, 0], [0, 0]], // scene-coord door positions, per frame
+          lastPose: { x: 0, y: 0, yaw: 0 },
           color: r.mode === 'tram'
             ? models.colors.tram[(rng() * models.colors.tram.length) | 0]
             : models.colors.trolleyStripes[(rng() * models.colors.trolleyStripes.length) | 0],
@@ -2978,12 +3130,133 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     }
   }
 
+  // ---- 22c: stop-hold helpers ------------------------------------------
+  // Terminus stop: loop route, stop within 40 m of the loop start or of a
+  // path end. Longer dwell (60-90 s) + higher hard cap (90 s).
+  function stopIsTerminus(r, j) {
+    if (r.loopS < 0) return false;
+    const s = r.stops[j];
+    return Math.abs(s - r.loopS) < 40 || s < 40 || s > r.path.len - 40;
+  }
+
+  // Waiters standing within 15 m of the stop point (world positions on
+  // their paths) — decides the base dwell at hold entry.
+  function countWaitersAt(sp) {
+    let n = 0;
+    for (const p of people) {
+      if (!p.wait || p.board || p.alight || p.riding) continue;
+      const seg = posAt(p.path, p.s, p.seg, _P);
+      const dx = p.path.segDX[seg], dy = p.path.segDY[seg];
+      const wx = _P.x + dy * p.off, wy = _P.y - dx * p.off;
+      if (Math.hypot(wx - sp[0], wy - sp[1]) <= 15) n++;
+    }
+    return n;
+  }
+
+  // Base dwell at hold entry: terminus 60-90 s, 15 + 3 s per waiter (cap
+  // 25 s), 8 s with no waiters. Hard caps (40 / 90) applied at hold entry.
+  function stopDwell(r, j) {
+    if (stopIsTerminus(r, j)) return 60 + rng() * 30;
+    const n = countWaitersAt(r.stopInfo[j].p);
+    return n > 0 ? Math.min(15 + 3 * n, 25) : 8;
+  }
+
+  // Any boarder/alighter of bus b still in motion? The dwell is extended
+  // (0.5 s steps, never past the hard cap) while this is true, so a bus
+  // never leaves with a person half-way to a door.
+  function stopBusy(b) {
+    for (const p of people) {
+      if (p.board && p.board.b === b) return true;
+      if (p.alight && p.alight.b === b) return true;
+    }
+    return false;
+  }
+
+  // Hold entry: assign up to 2 nearby waiters (within 15 m of the stop) to
+  // board and up to 4 riders of this bus to alight. b.doors was updated
+  // earlier this frame (the pose is known by then).
+  function assignBoard(b, j) {
+    const r = b.route;
+    const sp = r.stopInfo[j].p;
+    const d0 = b.doors[0], d1 = b.doors[1];
+    // boarders: the nearest waiters within 15 m of the stop first
+    const cands = [];
+    for (const p of people) {
+      if (!p.wait || p.board || p.alight || p.riding || p.enter) continue;
+      const seg = posAt(p.path, p.s, p.seg, _P);
+      const dx = p.path.segDX[seg], dy = p.path.segDY[seg];
+      const wx = _P.x + dy * p.off, wy = _P.y - dx * p.off;
+      const d = Math.hypot(wx - sp[0], wy - sp[1]);
+      if (d <= 15) cands.push({ p, wx, wy, d });
+    }
+    cands.sort((a, c) => a.d - c.d);
+    let boarded = 0;
+    for (const c of cands) {
+      if (boarded >= 2) break;
+      const p = c.p;
+      // the door nearer to the waiter
+      const dd0 = Math.hypot(d0[0] - c.wx, d0[1] - c.wy);
+      const dd1 = Math.hypot(d1[0] - c.wx, d1[1] - c.wy);
+      const door = dd0 <= dd1 ? 0 : 1;
+      const dp = b.doors[door];
+      const tdx = dp[0] - c.wx, tdy = dp[1] - c.wy; // scene vector
+      const dist = Math.hypot(tdx, tdy);
+      if (dist < 1e-6) continue;
+      p.home = { path: p.path, s: p.s, off: p.off, y: p.y };
+      p.board = {
+        phase: 0, ta: 0, tf: 0, D: dist,
+        ux: tdx / dist, uz: -tdy / dist, // world unit vector
+        wx0: c.wx, wz0: -c.wy,
+        x: dp[0], y: dp[1], b, door,
+      };
+      if (p.wslot) { p.wslot.occupant = null; p.wslot = null; }
+      boarded++;
+    }
+    // alighters: up to 4 riders of this bus (none already in motion)
+    let alighting = 0;
+    for (const p of people) {
+      if (alighting >= 4) break;
+      if (p.riding !== b || p.board || p.alight) continue;
+      const h = p.home || { path: p.path, s: p.s, off: p.off, y: p.y };
+      const seg = posAt(h.path, h.s, 0, _P);
+      const dx = h.path.segDX[seg], dy = h.path.segDY[seg];
+      const hx = _P.x + dy * h.off, hy = _P.y - dx * h.off; // scene
+      // the door nearer to the home pavement point
+      const dd0 = Math.hypot(d0[0] - hx, d0[1] - hy);
+      const dd1 = Math.hypot(d1[0] - hx, d1[1] - hy);
+      const door = dd0 <= dd1 ? 0 : 1;
+      const dp = b.doors[door];
+      const tdx = hx - dp[0], tdy = hy - dp[1]; // door -> home (scene)
+      const dist = Math.hypot(tdx, tdy);
+      if (dist < 1e-6) continue;
+      p.alight = {
+        phase: 0, ta: 0, tf: 0, D: dist,
+        ux: tdx / dist, uz: -tdy / dist, // world unit vector, door -> home
+        x: dp[0], y: dp[1], from: [dp[0], dp[1]], b, home: h,
+      };
+      alighting++;
+    }
+  }
+
   function updateBuses(dt) {
     for (let i = 0; i < nBuses; i++) {
       const b = buses[i];
       const r = b.route;
+      let heldNow = false; // 22c: hold entered this frame -> assign people
       if (b.dwell > 0) {
         b.dwell -= dt;
+        if (b.dwell <= 0) {
+          // 22c: extend the dwell in 0.5 s steps while a boarder/alighter
+          // of this bus is still in motion, never past the hard cap
+          if (b.stopIdx != null && simTime - b.holdT0 < b.dwellCap &&
+              stopBusy(b)) {
+            b.dwell = 0.5;
+          } else {
+            b.dwell = 0;
+            b.stopIdx = null; // dwell over: clear, re-accelerate at 1.4
+            b.holdS = null;
+          }
+        }
       } else if (b.swing) {
         updateBusSwing(b, dt);
       } else if (b.settle) {
@@ -3001,19 +3274,62 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         const li = segAt(r.path, b.s, b.seg);
         const distEnd = b.dir === 1 ? r.path.len - b.s : b.s;
         const slow = distEnd < 12 ? 0.4 + 0.6 * Math.max(distEnd, 0) / 12 : 1;
-        const vT = b.speed * Math.min(slow, r.lim[li] || 1);
+        let vT = b.speed * Math.min(slow, r.lim[li] || 1);
+        // 22c: target the next stop ahead — spec formula: SMALLEST
+        // r.stops[j] with (r.stops[j] - b.s) * b.dir > 0. r.stops is in
+        // scene.json order (NOT ascending), so every entry is scanned;
+        // for dir=1 that is the nearest stop ahead, for dir=-1 the
+        // smallest s value ahead (the route's far stop — e.g. the s=0
+        // cluster of 86-B, which only a dir=-1 bus can reach). served[]
+        // only guards re-triggering. A stop stays a candidate until its
+        // hold point (STOP_HOLD_OFF past the stop) is overshot by at most
+        // 1 m, so a bus that creeps past it still gets vT = 0, brakes to
+        // v < 0.05 and snaps instead of cruising on; brake into it with
+        // the profile vT <= sqrt(2 * a * dist) inside the STOP_BRAKE_D
+        // window, vT = 0 once the hold point is reached/overshot.
+        let holdJ = -1, holdS = 0, holdD = Infinity;
+        for (let j = 0; j < r.stops.length; j++) {
+          if (simTime - b.served[j] <= SERVED_GUARD_T) continue;
+          const hj = Math.min(Math.max(r.stops[j] + b.dir * STOP_HOLD_OFF,
+                                       0.5), r.path.len - 0.5);
+          const dj = (hj - b.s) * b.dir;
+          if (dj <= -1) continue; // hold point >1 m behind: not a candidate
+          if (holdJ < 0 || r.stops[j] < r.stops[holdJ]) {
+            holdJ = j; holdS = hj; holdD = dj;
+          }
+        }
+        if (holdJ >= 0 && holdD <= STOP_BRAKE_D) {
+          vT = Math.min(vT, holdD > 0
+            ? Math.sqrt(2 * STOP_BRAKE_A * holdD) : 0);
+        }
         const dv = vT - b.v;
         const acc = dv < 0 ? 4.5 : 1.4; // m/s^2 brake / accel
         b.v += Math.max(-acc * dt, Math.min(acc * dt, dv));
         b.s += b.dir * b.v * dt;
-        // pause briefly at stops
-        for (let j = 0; j < r.stops.length; j++) {
-          if (Math.abs(b.s - r.stops[j]) < 1.2 && simTime - b.served[j] > 25) {
-            b.dwell = 2.5 + (j % 3);
-            b.served[j] = simTime;
-            b.v = 0; // re-accelerate from the stop
-            break;
+        // 22c: hold entry — snap to the hold point once v < 0.05 m/s
+        if (holdJ >= 0 && b.v < 0.05 && (holdS - b.s) * b.dir <= 0.05) {
+          b.s = holdS;
+          b.v = 0;
+          b.stopIdx = holdJ;
+          b.holdS = holdS;
+          b.holdT0 = simTime;
+          const term = stopIsTerminus(r, holdJ);
+          b.dwellCap = term ? 90 : 40;
+          b.dwell = Math.min(stopDwell(r, holdJ), b.dwellCap);
+          b.served[holdJ] = simTime;
+          b.holds[holdJ]++;
+          b.holdT[holdJ] = simTime;
+          // cluster-mates: stops sharing this arc position are served too
+          // (86-B "Cartier Pajura" urcare/coborâre both project to s=0)
+          for (let j2 = 0; j2 < r.stops.length; j2++) {
+            if (j2 !== holdJ &&
+                Math.abs(r.stops[j2] - r.stops[holdJ]) < 0.01) {
+              b.served[j2] = simTime;
+              b.holds[j2]++;
+              b.holdT[j2] = simTime;
+            }
           }
+          heldNow = true;
         }
         if (b.s >= r.path.len) {
           if (r.loopS >= 0) {
@@ -3091,6 +3407,17 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       // swing arc, smoothstep settle blend, continuous 86-loop flip), so no
       // extra slew is applied here; the heading probe reads this.
       b.drawYaw = fyaw;
+
+      // 22c: door world positions — two doors at +/-3.2 m from the
+      // front-section centre along the heading (scene forward =
+      // (sin fyaw, -cos fyaw)), plus the last pose for vehicleAtStop.
+      {
+        const sY = Math.sin(fyaw), cY = Math.cos(fyaw);
+        b.doors[0][0] = fpx + sY * 3.2; b.doors[0][1] = fpy - cY * 3.2;
+        b.doors[1][0] = fpx - sY * 3.2; b.doors[1][1] = fpy + cY * 3.2;
+        b.lastPose.x = fpx; b.lastPose.y = fpy; b.lastPose.yaw = fyaw;
+      }
+      if (heldNow) assignBoard(b, b.stopIdx);
 
       // ---- articulated rear section: trailer kinematics. The rear axle
       // chases the hitch point TR_HITCH behind the front centre; its heading
@@ -4209,6 +4536,56 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       }
       return { assigned, entering, doors: doorIdx.length,
         entrances: ENTRANCES.length };
+    },
+    // 22c: a bus currently holding at a stop (dwell > 0 with a target stop)
+    // whose front-section centre (b.lastPose) is within radius (scene m) of
+    // pos [x, y]. Returns null or { vehicle, doors, routeRef, stopName,
+    // stopS }.
+    vehicleAtStop(pos, radius) {
+      if (!pos || pos.length < 2) return null;
+      const rad = radius != null ? radius : 0;
+      const r2 = rad * rad;
+      for (let i = 0; i < nBuses; i++) {
+        const b = buses[i];
+        if (!(b.dwell > 0) || b.stopIdx == null) continue;
+        const dx = b.lastPose.x - pos[0], dy = b.lastPose.y - pos[1];
+        if (dx * dx + dy * dy > r2) continue;
+        const si = b.route.stopInfo[b.stopIdx];
+        return {
+          vehicle: b, doors: b.doors, routeRef: b.route.ref,
+          stopName: si && si.name ? si.name : '', stopS: b.holdS,
+        };
+      }
+      return null;
+    },
+    // 22c: holds per stop index per route since init (the 300 s check runs
+    // from init, so the counters cover the check window) — proves every
+    // stop of every route is served.
+    debugStops() {
+      const out = [];
+      for (const r of routes) {
+        const stops = [];
+        for (let j = 0; j < r.stops.length; j++) {
+          let holds = 0, last = -99;
+          for (let i = 0; i < nBuses; i++) {
+            const b = buses[i];
+            if (b.route !== r) continue;
+            holds += b.holds[j];
+            if (b.holdT[j] > last) last = b.holdT[j];
+          }
+          stops.push({
+            s: +r.stops[j].toFixed(1),
+            name: r.stopInfo[j] ? (r.stopInfo[j].name || '') : '',
+            holds,
+            lastHold: last > -90 ? +last.toFixed(1) : null,
+          });
+        }
+        out.push({
+          ref: r.ref, mode: r.mode, len: +r.path.len.toFixed(1),
+          loopS: r.loopS >= 0 ? +r.loopS.toFixed(1) : null, stops,
+        });
+      }
+      return out;
     },
     setVisible(v) {
       visible = !!v;
