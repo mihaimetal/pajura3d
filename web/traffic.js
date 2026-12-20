@@ -4541,6 +4541,55 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       }
       return out;
     },
+    // Live world positions + speeds for the procedural audio synth
+    // (audio.js). World: x = scene x, z = -scene y, y = height. Only
+    // moving cars / transit + visible people; parked cars and riders
+    // hidden aboard buses are silent. `i` is the stable vehicle index
+    // used as a voice-pool key.
+    audioSources() {
+      const vehicles = [], outPeople = [];
+      for (let i = 0; i < nBuses; i++) {
+        const b = buses[i];
+        if (!b) continue;
+        if (!b.lastPose.x && !b.lastPose.y) continue; // not yet placed
+        vehicles.push({
+          kind: b.route.mode === 'tram' ? 'tram'
+            : b.route.mode === 'bus' ? 'bus' : 'trolleybus',
+          i, x: b.lastPose.x, y: 1.2, z: -b.lastPose.y,
+          v: b.swing ? BUS_TURN_V : (b.v || 0),
+        });
+      }
+      for (let i = 0; i < nCars; i++) {
+        const c = cars[i];
+        if (!c || c.parked) continue;
+        if (c.turn) {
+          posAt(c.turn.path, c.turn.s, c.turn.seg, _P);
+          vehicles.push({ kind: 'car', i, x: _P.x, y: 0.6, z: -_P.y, v: c.turn.v || 0 });
+        } else {
+          const d = driv[c.di];
+          const seg = posAt(d.path, c.s, c.seg, _P);
+          const s1 = seg + 1 < d.path.n - 1 ? seg + 1 : seg;
+          let dx = d.path.segDX[seg] + (d.path.segDX[s1] - d.path.segDX[seg]) * _P.t;
+          let dy = d.path.segDY[seg] + (d.path.segDY[s1] - d.path.segDY[seg]) * _P.t;
+          const il = 1 / (Math.hypot(dx, dy) || 1);
+          dx *= il; dy *= il;
+          const rx = dy * c.lane * c.dir, ry = -dx * c.lane * c.dir;
+          vehicles.push({ kind: 'car', i, x: _P.x + rx, y: 0.6, z: -(_P.y + ry), v: c.v || 0 });
+        }
+      }
+      for (let i = 0; i < nPeople; i++) {
+        const p = people[i];
+        if (!p) continue; // defensive: never let one bad entry kill the synth
+        if (p.riding || (p.enter && p.enter.phase === 2)) continue;
+        const seg = posAt(p.path, p.s, p.seg, _P);
+        const dx = p.path.segDX[seg], dy = p.path.segDY[seg];
+        outPeople.push({
+          x: _P.x + dy * p.off, y: p.y + 0.9, z: -(_P.y - dx * p.off),
+          v: p.wait ? 0 : (p.board || p.alight ? 1.2 : (p.speed || 0)),
+        });
+      }
+      return { vehicles, people: outPeople };
+    },
     // Live counts split by the Pajura boundary (moving cars / walkers /
     // stop waiters / parked cars), for the spawn-outside density check.
     debugDensity() {

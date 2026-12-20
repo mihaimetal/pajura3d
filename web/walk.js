@@ -680,9 +680,12 @@ export function createWalkMode(opts) {
   }
 
   // ---------------------------------------------------- simulation
+  // live avatar motion for the audio synth (audio.js footsteps)
+  let avatarSpeed = 0, avatarMoving = false;
   function simulate(dt, elapsed) {
     if (!active) return;
     if (ride) {
+      avatarSpeed = 0; avatarMoving = false; // aboard: no footsteps
       // 22f: boarding / riding / alighting — WASD + joystick ignored
       rideStep(dt);
     } else {
@@ -700,6 +703,7 @@ export function createWalkMode(opts) {
       const mx = -Math.sin(orbitYaw) * f + Math.cos(orbitYaw) * s;
       const mz = -Math.cos(orbitYaw) * f - Math.sin(orbitYaw) * s;
       if (il > 0.01) {
+        avatarSpeed = speed; avatarMoving = true;
         let nx = x + mx * speed * dt;
         let nz = z + mz * speed * dt;
         const res = resolveCircle(nx, nz, 0.35);
@@ -719,6 +723,7 @@ export function createWalkMode(opts) {
         // stride matched to the current speed (walk 1.4, run 3.5 m/s)
         animFreq = run ? 4.19 * 3.5 : 4.19 * 1.4;
       } else {
+        avatarSpeed = 0; avatarMoving = false;
         animMove = 0; // keep the last frequency
       }
       // 22f: offer boarding when a trolleybus is held at a stop nearby
@@ -817,6 +822,7 @@ export function createWalkMode(opts) {
 
   function update(dt, elapsed) { simulate(dt, elapsed); }
   function getAvatarPos() { return { x, y, z }; }
+  function getMotion() { return { x, y, z, speed: avatarSpeed, moving: avatarMoving }; }
   function getYaw() { return yaw; }
   function setOrbitYaw(y) { orbitYaw = y; snapNext = true; }
   function facePoint(px, pz) {
@@ -866,7 +872,7 @@ export function createWalkMode(opts) {
   }
 
   return {
-    setActive, update, getAvatarPos, getYaw, setOrbitYaw, facePoint, stepDebug,
+    setActive, update, getAvatarPos, getMotion, getYaw, setOrbitYaw, facePoint, stepDebug,
     debugRide, dispose,
   };
 }

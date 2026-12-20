@@ -164,7 +164,7 @@ body {
 #helpBtn:hover { border-color: var(--accent); color: var(--accent); }
 #helpBtn[aria-expanded="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
 
-#trafficBtn, #nightBtn {
+#trafficBtn, #nightBtn, #soundBtn {
   flex: 0 0 auto;
   height: 38px;
   padding: 0 14px;
@@ -178,9 +178,17 @@ body {
   cursor: pointer;
   white-space: nowrap;
 }
-#trafficBtn:hover, #nightBtn:hover { border-color: var(--accent); color: var(--accent); }
-#trafficBtn[aria-pressed="true"], #nightBtn[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
-#trafficBtn[aria-pressed="true"]:hover, #nightBtn[aria-pressed="true"]:hover { color: #fff; }
+#trafficBtn:hover, #nightBtn:hover, #soundBtn:hover { border-color: var(--accent); color: var(--accent); }
+#trafficBtn[aria-pressed="true"], #nightBtn[aria-pressed="true"], #soundBtn[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+#trafficBtn[aria-pressed="true"]:hover, #nightBtn[aria-pressed="true"]:hover, #soundBtn[aria-pressed="true"]:hover { color: #fff; }
+
+#soundVol {
+  flex: 0 0 auto;
+  width: 76px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+#soundVol:disabled { opacity: 0.45; cursor: default; }
 
 /* ---------- help panel ---------- */
 
