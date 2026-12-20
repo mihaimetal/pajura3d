@@ -2788,6 +2788,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           // spawn at the curvature-limit speed for the spawn point
           v: spd * Math.min(1, r.lim[segAt(r.path, s0, 0)] || 1),
           seg: 0, dwell: 0,
+          avatarHold: false, // 22f: walk-mode avatar boarding/alighting — freeze the dwell
           served: new Float64Array(r.stops.length).fill(-99),
           // 22c: stop holds + boarding/alighting state
           passengers: 0,
@@ -3287,17 +3288,21 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       const r = b.route;
       let heldNow = false; // 22c: hold entered this frame -> assign people
       if (b.dwell > 0) {
-        b.dwell -= dt;
-        if (b.dwell <= 0) {
-          // 22c: extend the dwell in 0.5 s steps while a boarder/alighter
-          // of this bus is still in motion, never past the hard cap
-          if (b.stopIdx != null && simTime - b.holdT0 < b.dwellCap &&
-              stopBusy(b)) {
-            b.dwell = 0.5;
-          } else {
-            b.dwell = 0;
-            b.stopIdx = null; // dwell over: clear, re-accelerate at 1.4
-            b.holdS = null;
+        // 22f: while the walk-mode avatar boards/alights this bus the hold
+        // is frozen — the dwell only counts down once avatarHold is cleared
+        if (!b.avatarHold) {
+          b.dwell -= dt;
+          if (b.dwell <= 0) {
+            // 22c: extend the dwell in 0.5 s steps while a boarder/alighter
+            // of this bus is still in motion, never past the hard cap
+            if (b.stopIdx != null && simTime - b.holdT0 < b.dwellCap &&
+                stopBusy(b)) {
+              b.dwell = 0.5;
+            } else {
+              b.dwell = 0;
+              b.stopIdx = null; // dwell over: clear, re-accelerate at 1.4
+              b.holdS = null;
+            }
           }
         }
       } else if (b.swing) {
@@ -4600,6 +4605,43 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         };
       }
       return null;
+    },
+    // 22f: live info about one vehicle (the internal bus object, e.g. from
+    // vehicleAtStop). Returns null if the vehicle is not found, else the
+    // pose/doors/route details walk.js needs while riding — including data
+    // that only exists while MOVING (vehicleAtStop works only at a stop).
+    vehicleInfo(vehicle) {
+      if (!vehicle) return null;
+      let b = null;
+      for (let i = 0; i < nBuses; i++) {
+        if (buses[i] === vehicle) { b = buses[i]; break; }
+      }
+      if (!b) return null;
+      const r = b.route;
+      let stopName = '';
+      if (b.stopIdx != null && r.stopInfo[b.stopIdx]) {
+        stopName = r.stopInfo[b.stopIdx].name || '';
+      }
+      // first stopInfo entry strictly ahead of b.s in direction b.dir
+      // (never assume b.dir stays +1 — loop routes flip it)
+      let next = null, nextAhead = Infinity;
+      for (let j = 0; j < r.stops.length; j++) {
+        const ahead = (r.stops[j] - b.s) * b.dir;
+        if (ahead <= 0) continue;
+        if (ahead < nextAhead) { nextAhead = ahead; next = r.stopInfo[j] || null; }
+      }
+      return {
+        pos: [b.lastPose.x, b.lastPose.y],
+        yaw: b.lastPose.yaw,
+        doors: b.doors,
+        routeRef: r.ref,
+        mode: r.mode,
+        holding: b.dwell > 0 && b.stopIdx != null,
+        stopName,
+        nextStopName: next && next.name ? next.name : '',
+        nextStopS: next ? next.s : null,
+        dwell: b.dwell,
+      };
     },
     // 22c: holds per stop index per route since init (the 300 s check runs
     // from init, so the counters cover the check window) — proves every

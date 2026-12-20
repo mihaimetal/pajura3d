@@ -102,6 +102,9 @@ export function createWalkMode(opts) {
     { minX: -1e9, maxX: 1e9, minZ: -1e9, maxZ: 1e9 };
   // optional: the app camera to drive. Headless stepDebug() runs without one.
   const camera = opts.camera || null;
+  // optional: the traffic module (walk.js 22f rides trolleybuses). Every
+  // ride feature is guarded on it — headless stepDebug() runs without one.
+  const traffic = opts.traffic || null;
 
   // ---------------------------------------------------- ground: road network
   const allRoads = sceneData.roads || [];
@@ -327,6 +330,16 @@ export function createWalkMode(opts) {
   const camWant = new THREE.Vector3();
   const lookWant = new THREE.Vector3();
 
+  // 22f: trolleybus ride state.
+  // ride: null, or { phase: 'board'|'ride'|'alight', vehicle, doorIdx,
+  //   tx, tz (alight target, world), lastDoor: [wx, wz] (last known door
+  //   world position — the safe place to drop the avatar if the bus dies) }
+  // boardHit: { vehicle, doorIdx } while the prompt offers boarding.
+  let ride = null;
+  let boardHit = null;
+  let promptMode = null;   // null | 'board' | 'alight' — what the prompt does
+  let promptVisible = false;
+
   // ---------------------------------------------------- input: keyboard
   const keys = new Set();
   const PREVENT = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space']);
@@ -335,6 +348,12 @@ export function createWalkMode(opts) {
   }
   function onKeyDown(e) {
     if (!active || typingTarget(e.target)) return;
+    // 22f: E boards / alights while the prompt is visible (never a move key);
+    // e.repeat keeps a held E from re-boarding the instant the alight ends
+    if (e.code === 'KeyE') {
+      if (!e.repeat && promptVisible) { e.preventDefault(); onPromptClick(); }
+      return;
+    }
     if (PREVENT.has(e.code)) e.preventDefault();
     keys.add(e.code);
   }
@@ -406,6 +425,61 @@ export function createWalkMode(opts) {
     joyKnob.style.transform = 'translate(0px,0px)';
   }
 
+  // ---------------------------------------------------- 22f: prompt + panel
+  // Boarding prompt button and ride info panel — same container and styling
+  // rules as the joystick, created only when there is a DOM.
+  let promptBtn = null, ridePanel = null, ridePanelText = null;
+  let panelText = '';
+  if (hasDoc && container) {
+    promptBtn = document.createElement('button');
+    promptBtn.type = 'button';
+    promptBtn.style.cssText = 'position:absolute; right:14px;' +
+      'bottom:calc(64px + env(safe-area-inset-bottom));' +
+      'z-index:20; border:1px solid rgba(34,48,58,0.25); border-radius:12px;' +
+      'padding:10px 16px; background:rgba(255,255,255,0.85); color:#22303a;' +
+      'font:600 14px Inter,system-ui,sans-serif;' +
+      'box-shadow:0 2px 10px rgba(34,48,58,0.14); cursor:pointer;' +
+      'display:none;';
+    promptBtn.addEventListener('click', onPromptClick);
+    container.appendChild(promptBtn);
+    ridePanel = document.createElement('div');
+    ridePanel.style.cssText = 'position:absolute; left:50%; transform:translateX(-50%);' +
+      'top:calc(64px + env(safe-area-inset-top));' +
+      'z-index:20; border:1px solid rgba(34,48,58,0.25); border-radius:12px;' +
+      'padding:8px 14px; background:rgba(255,255,255,0.85); color:#22303a;' +
+      'font:600 13px Inter,system-ui,sans-serif; white-space:nowrap;' +
+      'box-shadow:0 2px 10px rgba(34,48,58,0.14); display:none;';
+    ridePanelText = document.createElement('span');
+    ridePanel.appendChild(ridePanelText);
+    container.appendChild(ridePanel);
+  }
+  function showPrompt(label) {
+    promptVisible = true;
+    if (!promptBtn) return;
+    promptBtn.textContent = label;
+    promptBtn.style.display = 'block';
+  }
+  function hidePrompt() {
+    promptVisible = false;
+    if (promptBtn) promptBtn.style.display = 'none';
+  }
+  function setPanelText(t) {
+    if (t === panelText) return; // cheap: only touch the DOM when it changes
+    panelText = t;
+    if (ridePanelText) ridePanelText.textContent = t;
+  }
+  function showPanel() {
+    if (ridePanel) ridePanel.style.display = 'block';
+  }
+  function hidePanel() {
+    if (ridePanel) ridePanel.style.display = 'none';
+  }
+  function onPromptClick() {
+    if (!active) return;
+    if (promptMode === 'board') startBoarding();
+    else if (promptMode === 'alight') startAlighting();
+  }
+
   // listener wiring (handlers act only while active)
   const winL = [['keydown', onKeyDown], ['keyup', onKeyUp]];
   const cvL = [['pointerdown', onPointerDown], ['pointermove', onPointerMove],
@@ -417,72 +491,297 @@ export function createWalkMode(opts) {
     canvas.addEventListener(t, f, t === 'wheel' ? { passive: true } : undefined);
   if (joyBase) for (const [t, f] of joyL) joyBase.addEventListener(t, f);
 
+  // ---------------------------------------------------- 22f: the ride itself
+  // All of it is guarded on `traffic` — headless stepDebug() runs without it.
+
+  // door scene [dx, dy] -> world (dx, -dy)
+  function doorWorld(info, doorIdx) {
+    const d = info.doors[doorIdx] || info.doors[0];
+    return [d[0], -d[1]];
+  }
+
+  function insideAnyBuilding(px, pz) {
+    const cgx = Math.floor(px / CELL), cgz = Math.floor(pz / CELL);
+    for (let gx = cgx - 1; gx <= cgx + 1; gx++) {
+      for (let gz = cgz - 1; gz <= cgz + 1; gz++) {
+        const arr = bGrid.get(gx + ',' + gz);
+        if (!arr) continue;
+        for (const bi of arr) {
+          if (pointInRing(px, pz, buildings[bi].ring)) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // each frame while walking (not riding): offer boarding when a bus is
+  // held at a stop within 6 m and one of its doors is within 6 m
+  function updateBoardPrompt() {
+    if (!traffic || !traffic.vehicleAtStop) {
+      boardHit = null; promptMode = null; hidePrompt(); return;
+    }
+    const hit = traffic.vehicleAtStop([x, -z], 6); // scene y = -world z
+    let bestDoor = -1, bestD = Infinity;
+    if (hit) {
+      for (let di = 0; di < hit.doors.length; di++) {
+        const d = Math.hypot(hit.doors[di][0] - x, hit.doors[di][1] + z);
+        if (d < bestD) { bestD = d; bestDoor = di; }
+      }
+    }
+    if (hit && bestDoor >= 0 && bestD <= 6) {
+      boardHit = { vehicle: hit.vehicle, doorIdx: bestDoor };
+      promptMode = 'board';
+      showPrompt('Urcă în ' + hit.routeRef);
+    } else {
+      boardHit = null;
+      promptMode = null;
+      hidePrompt();
+    }
+  }
+
+  function startBoarding() {
+    if (ride || !boardHit || !traffic || !traffic.vehicleInfo) return;
+    const v = boardHit.vehicle;
+    if (!traffic.vehicleInfo(v)) { // gone already: drop the offer
+      boardHit = null; promptMode = null; hidePrompt(); return;
+    }
+    // hold the bus FIRST so it cannot leave while the avatar walks to it
+    v.avatarHold = true;
+    ride = { phase: 'board', vehicle: v, doorIdx: boardHit.doorIdx,
+      tx: 0, tz: 0, lastDoor: null };
+    boardHit = null;
+    promptMode = null;
+    hidePrompt();
+  }
+
+  function startAlighting() {
+    if (!ride || ride.phase !== 'ride' ||
+        !traffic || !traffic.vehicleInfo) return;
+    const v = ride.vehicle;
+    const info = traffic.vehicleInfo(v);
+    if (!info) return; // rideStep cancels the ride if the bus is invalid
+    // hold the bus FIRST, then step off at the door
+    v.avatarHold = true;
+    const dw = doorWorld(info, ride.doorIdx);
+    const dx = dw[0], dz = dw[1];
+    // outward normal: the door's offset relative to the vehicle centre —
+    // the side of the heading pointing away from pos, normalised
+    const px = info.pos[0], pz = -info.pos[1];
+    let nx = dx - px, nz = dz - pz;
+    const nl = Math.hypot(nx, nz);
+    if (nl > 1e-6) { nx /= nl; nz /= nl; } else { nx = 0; nz = 0; }
+    // pavement point 3 m from the door along the outward normal; inside a
+    // building footprint -> fall back to door + outward * 2
+    let tx = dx + nx * 3, tz = dz + nz * 3;
+    if (insideAnyBuilding(tx, tz)) { tx = dx + nx * 2; tz = dz + nz * 2; }
+    // the avatar becomes visible at the door and walks to the target
+    x = dx; z = dz;
+    y = groundY(x, z);
+    root.visible = true;
+    yaw = Math.atan2(tx - x, tz - z);
+    // orbitYaw left untouched: the chase camera keeps following the held
+    // vehicle through the step-off (see the camera section below)
+    ride = { phase: 'alight', vehicle: v, doorIdx: ride.doorIdx,
+      tx, tz, lastDoor: [dx, dz], yawRef: ride.yawRef };
+    hidePrompt();
+    promptMode = null;
+    hidePanel();
+  }
+
+  // the vehicle died under us: board -> resume walking in place, ride ->
+  // drop the avatar at the last known door position, alight -> keep walking
+  function cancelRide() {
+    const r = ride;
+    ride = null;
+    promptMode = null;
+    hidePrompt();
+    hidePanel();
+    if (!r) return;
+    if (r.vehicle) r.vehicle.avatarHold = false;
+    if (r.phase === 'ride' && r.lastDoor) {
+      x = r.lastDoor[0];
+      z = r.lastDoor[1];
+      y = groundY(x, z);
+      orbitYaw = yaw + Math.PI;
+    }
+    root.visible = true;
+    animMove = 0;
+  }
+
+  function rideStep(dt) {
+    const v = ride.vehicle;
+    const info = traffic && traffic.vehicleInfo
+      ? traffic.vehicleInfo(v) : null;
+    if (!info) { cancelRide(); return; }
+    if (ride.phase === 'board') {
+      // the hold was lost (dwell expired before avatarHold landed): the bus
+      // is pulling away — never chase it, drop back to normal walking
+      if (!info.holding) { cancelRide(); return; }
+      // straight line to the (held, therefore static) door at 1.4 m/s
+      const dw = doorWorld(info, ride.doorIdx);
+      ride.tx = dw[0]; ride.tz = dw[1];
+      ride.lastDoor = [dw[0], dw[1]];
+      const dx = ride.tx - x, dz = ride.tz - z;
+      const d = Math.hypot(dx, dz);
+      const step = 1.4 * dt;
+      if (d <= step || d < 1e-6) {
+        // arrived: hide the avatar, release the hold, start riding
+        x = ride.tx; z = ride.tz;
+        v.avatarHold = false;
+        root.visible = false;
+        ride = { phase: 'ride', vehicle: v, doorIdx: ride.doorIdx,
+          tx: 0, tz: 0, lastDoor: [x, z], yawRef: info.yaw };
+        orbitYaw = info.yaw + Math.PI; // camera settles behind the vehicle
+        showPanel();
+      } else {
+        x += (dx / d) * step;
+        z += (dz / d) * step;
+        yaw = Math.atan2(dx, dz); // face the direction of travel
+        animMove = 1;
+        animFreq = 4.19 * 1.4;
+      }
+      return;
+    }
+    if (ride.phase === 'ride') {
+      ride.lastDoor = doorWorld(info, ride.doorIdx);
+      // panel: route + next stop (updated only when the text changes)
+      setPanelText('Traseu: ' + info.routeRef +
+        ' · Următoarea stație: ' + info.nextStopName);
+      // "Coboară" at every stop where the bus holds
+      if (info.holding) {
+        if (promptMode !== 'alight') {
+          promptMode = 'alight';
+          showPrompt('Coboară');
+        }
+      } else {
+        promptMode = null;
+        hidePrompt();
+      }
+      return;
+    }
+    // phase === 'alight': straight line to the pavement target at 1.4 m/s
+    const dx = ride.tx - x, dz = ride.tz - z;
+    const d = Math.hypot(dx, dz);
+    const step = 1.4 * dt;
+    if (d <= step || d < 1e-6) {
+      x = ride.tx; z = ride.tz;
+      v.avatarHold = false;
+      ride = null; // back to normal walk mode
+      orbitYaw = yaw + Math.PI; // camera behind the avatar
+      hidePrompt();
+      promptMode = null;
+    } else {
+      x += (dx / d) * step;
+      z += (dz / d) * step;
+      yaw = Math.atan2(dx, dz);
+      animMove = 1;
+      animFreq = 4.19 * 1.4;
+    }
+  }
+
   // ---------------------------------------------------- simulation
   function simulate(dt, elapsed) {
     if (!active) return;
-    // input vector from keys + joystick, clamped to length 1
-    let f = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) -
-            (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
-    let s = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) -
-            (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
-    const run = keys.has('ShiftLeft') || keys.has('ShiftRight');
-    f += -joyY; s += joyX; // joystick up = forward
-    let il = Math.hypot(f, s);
-    if (il > 1) { f /= il; s /= il; il = 1; }
-    const speed = run ? 3.5 : 1.4;
-    // camera-relative basis (world XZ)
-    const mx = -Math.sin(orbitYaw) * f + Math.cos(orbitYaw) * s;
-    const mz = -Math.cos(orbitYaw) * f - Math.sin(orbitYaw) * s;
-    if (il > 0.01) {
-      let nx = x + mx * speed * dt;
-      let nz = z + mz * speed * dt;
-      const res = resolveCircle(nx, nz, 0.35);
-      nx = res.x; nz = res.z;
-      // clamp to bounds (0.6 m margin)
-      nx = Math.min(Math.max(nx, bounds.minX + 0.6), bounds.maxX - 0.6);
-      nz = Math.min(Math.max(nz, bounds.minZ + 0.6), bounds.maxZ - 0.6);
-      x = nx; z = nz;
-      // turn towards the move direction: shortest arc, at most 10 rad/s
-      let dY = Math.atan2(mx, mz) - yaw;
-      while (dY > Math.PI) dY -= 2 * Math.PI;
-      while (dY < -Math.PI) dY += 2 * Math.PI;
-      const maxTurn = 10 * dt;
-      dY = Math.max(-maxTurn, Math.min(maxTurn, dY));
-      yaw += dY;
-      animMove = 1;
-      // stride matched to the current speed (walk 1.4, run 3.5 m/s)
-      animFreq = run ? 4.19 * 3.5 : 4.19 * 1.4;
+    if (ride) {
+      // 22f: boarding / riding / alighting — WASD + joystick ignored
+      rideStep(dt);
     } else {
-      animMove = 0; // keep the last frequency
+      // input vector from keys + joystick, clamped to length 1
+      let f = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) -
+              (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
+      let s = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) -
+              (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
+      const run = keys.has('ShiftLeft') || keys.has('ShiftRight');
+      f += -joyY; s += joyX; // joystick up = forward
+      let il = Math.hypot(f, s);
+      if (il > 1) { f /= il; s /= il; il = 1; }
+      const speed = run ? 3.5 : 1.4;
+      // camera-relative basis (world XZ)
+      const mx = -Math.sin(orbitYaw) * f + Math.cos(orbitYaw) * s;
+      const mz = -Math.cos(orbitYaw) * f - Math.sin(orbitYaw) * s;
+      if (il > 0.01) {
+        let nx = x + mx * speed * dt;
+        let nz = z + mz * speed * dt;
+        const res = resolveCircle(nx, nz, 0.35);
+        nx = res.x; nz = res.z;
+        // clamp to bounds (0.6 m margin)
+        nx = Math.min(Math.max(nx, bounds.minX + 0.6), bounds.maxX - 0.6);
+        nz = Math.min(Math.max(nz, bounds.minZ + 0.6), bounds.maxZ - 0.6);
+        x = nx; z = nz;
+        // turn towards the move direction: shortest arc, at most 10 rad/s
+        let dY = Math.atan2(mx, mz) - yaw;
+        while (dY > Math.PI) dY -= 2 * Math.PI;
+        while (dY < -Math.PI) dY += 2 * Math.PI;
+        const maxTurn = 10 * dt;
+        dY = Math.max(-maxTurn, Math.min(maxTurn, dY));
+        yaw += dY;
+        animMove = 1;
+        // stride matched to the current speed (walk 1.4, run 3.5 m/s)
+        animFreq = run ? 4.19 * 3.5 : 4.19 * 1.4;
+      } else {
+        animMove = 0; // keep the last frequency
+      }
+      // 22f: offer boarding when a trolleybus is held at a stop nearby
+      updateBoardPrompt();
     }
-    // ground: smooth towards the sampled surface Y
-    const gy = groundY(x, z);
-    y += (gy - y) * (1 - Math.exp(-14 * dt));
-    // transform (the geometry origin is at the feet)
-    root.position.set(x, y, z);
-    root.rotation.y = yaw;
-    // walk animation: per-instance shader attributes (instance 0)
-    for (const g of animGeoms) {
-      const aM = g.getAttribute('aMove');
-      aM.setX(0, animMove); aM.needsUpdate = true;
-      const aF = g.getAttribute('aFreq');
-      aF.setX(0, animFreq); aF.needsUpdate = true;
+    const phase = ride ? ride.phase : null;
+    if (phase !== 'ride') {
+      // ground: smooth towards the sampled surface Y (avatar visible while
+      // walking / boarding / alighting; hidden while riding)
+      const gy = groundY(x, z);
+      y += (gy - y) * (1 - Math.exp(-14 * dt));
+      // transform (the geometry origin is at the feet)
+      root.position.set(x, y, z);
+      root.rotation.y = yaw;
+      // walk animation: per-instance shader attributes (instance 0)
+      for (const g of animGeoms) {
+        const aM = g.getAttribute('aMove');
+        aM.setX(0, animMove); aM.needsUpdate = true;
+        const aF = g.getAttribute('aFreq');
+        aF.setX(0, animFreq); aF.needsUpdate = true;
+      }
     }
     models.update(elapsed); // drives the shared uTime uniform
     // camera follow (skipped when no camera was passed, e.g. headless tests)
     const k = snapNext ? 1 : 1 - Math.exp(-9 * dt);
     snapNext = false;
     if (camera) {
-      const h = dist * Math.cos(pitch);
-      const upY = 1.7 + dist * Math.sin(pitch);
-      camWant.set(x + Math.sin(orbitYaw) * h, y + upY, z + Math.cos(orbitYaw) * h);
-      lookWant.set(x, y + 1.35, z);
-      camera.position.lerp(camWant, k);
-      lookTarget.lerp(lookWant, k);
-      camera.lookAt(lookTarget);
-      // keep the camera above the ground under it
-      const gy2 = groundY(camera.position.x, camera.position.z);
-      if (camera.position.y < gy2 + 0.4) camera.position.y = gy2 + 0.4;
+      if (phase === 'ride' || phase === 'alight') {
+        // 22f: chase the vehicle from behind/side — orbitYaw is the camera
+        // angle around it; the base angle tracks the vehicle heading (turns
+        // and the 86 loop direction flip swing the camera behind it) while
+        // a drag offset is preserved. The chase view also covers the alight
+        // step-off, so the camera stays on the held bus until the avatar is
+        // on the pavement (orbitYaw then stops changing: the bus is held).
+        const info = traffic && traffic.vehicleInfo
+          ? traffic.vehicleInfo(ride.vehicle) : null;
+        if (info) {
+          const vx = info.pos[0], vz = -info.pos[1];
+          const vy = groundY(vx, vz);
+          let dY = info.yaw - ride.yawRef;
+          while (dY > Math.PI) dY -= 2 * Math.PI;
+          while (dY < -Math.PI) dY += 2 * Math.PI;
+          orbitYaw += dY;
+          ride.yawRef = info.yaw;
+          camWant.set(vx + Math.sin(orbitYaw) * 14, vy + 5,
+            vz + Math.cos(orbitYaw) * 14);
+          lookWant.set(vx, vy + 1.5, vz);
+          camera.position.lerp(camWant, k);
+          lookTarget.lerp(lookWant, k);
+          camera.lookAt(lookTarget);
+        }
+      } else {
+        const h = dist * Math.cos(pitch);
+        const upY = 1.7 + dist * Math.sin(pitch);
+        camWant.set(x + Math.sin(orbitYaw) * h, y + upY, z + Math.cos(orbitYaw) * h);
+        lookWant.set(x, y + 1.35, z);
+        camera.position.lerp(camWant, k);
+        lookTarget.lerp(lookWant, k);
+        camera.lookAt(lookTarget);
+        // keep the camera above the ground under it
+        const gy2 = groundY(camera.position.x, camera.position.z);
+        if (camera.position.y < gy2 + 0.4) camera.position.y = gy2 + 0.4;
+      }
     }
   }
 
@@ -490,6 +789,15 @@ export function createWalkMode(opts) {
   function setActive(on) {
     on = !!on;
     active = on;
+    // 22f: switching walk mode off mid-ride clears the ride state, hides the
+    // prompt/panel and leaves the vehicle unheld
+    if (!on && ride) {
+      if (ride.vehicle) ride.vehicle.avatarHold = false;
+      ride = null;
+    }
+    if (!on) { boardHit = null; promptMode = null; }
+    hidePrompt();
+    hidePanel();
     root.visible = on;
     if (joyBase) joyBase.style.display = on && coarsePointer ? 'block' : 'none';
     if (!on) {
@@ -522,6 +830,25 @@ export function createWalkMode(opts) {
     }
   }
 
+  // 22f: read-only ride diagnostics for the headless probes (no gameplay
+  // meaning) — phase, live vehicle info and the avatar hold state.
+  function debugRide() {
+    if (!ride) return null;
+    const info = traffic && traffic.vehicleInfo
+      ? traffic.vehicleInfo(ride.vehicle) : null;
+    return {
+      phase: ride.phase,
+      routeRef: info ? info.routeRef : null,
+      stopName: info ? info.stopName : null,
+      nextStopName: info ? info.nextStopName : null,
+      busPos: info ? info.pos : null,
+      holding: info ? info.holding : null,
+      avatarHold: !!(ride.vehicle && ride.vehicle.avatarHold),
+      avatarVisible: root.visible,
+      pos: { x, y, z },
+    };
+  }
+
   function dispose() {
     if (hasWin) for (const [t, f] of winL) window.removeEventListener(t, f);
     for (const [t, f] of cvL) canvas.removeEventListener(t, f);
@@ -529,11 +856,17 @@ export function createWalkMode(opts) {
       for (const [t, f] of joyL) joyBase.removeEventListener(t, f);
       if (joyBase.parentNode) joyBase.parentNode.removeChild(joyBase);
     }
+    if (promptBtn) {
+      promptBtn.removeEventListener('click', onPromptClick);
+      if (promptBtn.parentNode) promptBtn.parentNode.removeChild(promptBtn);
+    }
+    if (ridePanel && ridePanel.parentNode) ridePanel.parentNode.removeChild(ridePanel);
     scene.remove(root);
     models.dispose();
   }
 
   return {
-    setActive, update, getAvatarPos, getYaw, setOrbitYaw, facePoint, stepDebug, dispose,
+    setActive, update, getAvatarPos, getYaw, setOrbitYaw, facePoint, stepDebug,
+    debugRide, dispose,
   };
 }

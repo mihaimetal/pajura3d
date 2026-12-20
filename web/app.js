@@ -2052,6 +2052,8 @@ async function buildWorld() {
 
   // mod pieton (walk.js): avatar third-person pe trotuarul de la terminusul 86.
   // roadYArr e deja completat de addRoads(); limits = world bounds pentru clamp.
+  // traffic: troleibuzele pe care le poate urca avatarul (22f) — traffic e
+  // creat mai sus decât walk, deci obiectul există deja aici.
   walk = createWalkMode({
     THREE,
     scene,
@@ -2061,6 +2063,7 @@ async function buildWorld() {
     sceneData,
     roadYAt: (i) => roadYArr[i] || ROAD_BASE_Y,
     bounds: { minX: world.minX, maxX: world.maxX, minZ: world.minZ, maxZ: world.maxZ },
+    traffic,
   });
 
   setProgress(0.85, 'Se adaugă spațiile verzi…');
