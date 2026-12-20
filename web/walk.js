@@ -585,6 +585,55 @@ export function createWalkMode(opts) {
       if (Math.hypot(dw[0] - x, -dw[1] - z) > BOARD_REACH) continue;
       return { vehicle: v, doorIdx: bi };
     }
+    // second pass: a click through an OPEN doorway hits the far wall,
+    // front face, floor or glass, not a door leaf — the doorway centre
+    // is empty space, and raycast ignores the shader slide. Test
+    // analytically whether the ray crosses a side plane (model lx =
+    // +/-1.25) inside a door opening (lz within 0.75 of a doorZ,
+    // y 0.84..2.45), then require a hit on the held bus near the avatar
+    // behind that plane. A window / panel crossing fails the door-zone
+    // test, so clicking mid-cabin does not board.
+    if (traffic.vehicleAtStop) {
+      const near = traffic.vehicleAtStop([x, -z], 6);
+      if (near) {
+        const info = traffic.vehicleInfo(near.vehicle);
+        if (info && info.holding && info.doorOpen > 0.5) {
+          const o = boardRay.ray.origin, d = boardRay.ray.direction;
+          const ox = o.x - info.pos[0], oz = o.z + info.pos[1];
+          const sy = Math.sin(info.yaw), cy = Math.cos(info.yaw);
+          const lx0 = ox * cy - oz * sy, lz0 = ox * sy + oz * cy;
+          const ldx = d.x * cy - d.z * sy, ldz = d.x * sy + d.z * cy;
+          let crossT = Infinity;
+          if (Math.abs(ldx) > 1e-9) {
+            for (const side of [1.25, -1.25]) {
+              const t = (side - lx0) / ldx;
+              if (t <= 0 || t >= crossT) continue;
+              const y = o.y + d.y * t, lz = lz0 + ldz * t;
+              if (y < 0.84 || y > 2.45) continue;
+              if (![7.15, 0.35, -4.8].some((dzv) => Math.abs(lz - dzv) <= 0.75)) continue;
+              crossT = t;
+            }
+          }
+          if (crossT !== Infinity && pick.vehicleMeshes && pick.vehicleOfMesh) {
+            const hits = boardRay.intersectObjects(pick.vehicleMeshes, false);
+            const inside = hits.find((h) =>
+              pick.vehicleOfMesh(h.object, h.instanceId) === near.vehicle &&
+              h.distance > crossT - 0.05);
+            if (inside) {
+              let bi = -1, bd = Infinity;
+              for (let di = 0; di < info.doors.length; di++) {
+                const dd = Math.hypot(info.doors[di][0] - inside.point.x,
+                  -info.doors[di][1] - inside.point.z);
+                if (dd < bd) { bd = dd; bi = di; }
+              }
+              const dw = info.doors[bi];
+              if (Math.hypot(dw[0] - x, -dw[1] - z) <= BOARD_REACH)
+                return { vehicle: near.vehicle, doorIdx: bi };
+            }
+          }
+        }
+      }
+    }
     return null;
   }
   function tryBoardClick(cx, cy) {

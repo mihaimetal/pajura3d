@@ -491,16 +491,29 @@ function buildTransit(THREE, kind, lod) {
     // box, so the glass window band (below) and the open doors look into
     // a real interior (floor + seats) instead of solid paint. Exterior
     // silhouette is unchanged — the panels sit on the same outer planes.
+    // Lower side panels and the skirt are cut at the door zones too: a
+    // full-length panel / skirt wall across a doorway is opaque up to
+    // y=1.75 / y=1.05 and hides the interior (and the step) behind it.
+    // Door zones get only a low sill / threshold below the interior
+    // floor (top y=0.84, floor top 0.92) so the doorway is open
+    // 0.84..2.45 (header) and the floor is visible through it.
+    const doorIn = doorZ.filter((dz) => dz > z0 && dz < z1);
     for (const sx of [1, -1]) {
-      paint.push(partBox(THREE, 0.06, 0.70, len, sx * (W / 2 - 0.03), 1.40, cz, bodyCol)); // lower side
+      for (const [a, b] of zSegs(z0, z1))
+        paint.push(partBox(THREE, 0.06, 0.70, b - a, sx * (W / 2 - 0.03), 1.40, (a + b) / 2, bodyCol)); // lower side
       paint.push(partBox(THREE, 0.06, 0.25, len, sx * (W / 2 - 0.03), 2.575, cz, bodyCol)); // header above glass
+      for (const dz of doorIn)
+        paint.push(partBox(THREE, 0.06, 0.24, 1.38, sx * (W / 2 - 0.03), 0.72, dz, bodyCol)); // door sill
     }
     // outer end face only (front of the front section / rear of the rear
     // section) — the inner ends stay open so the cabins connect through
     // the bellows instead of being walled off from each other
     paint.push(partBox(THREE, W - 0.12, 0.70, 0.06, 0, 1.40,
       withFront ? z1 - 0.03 : z0 + 0.03, bodyCol));
-    trim.push(partBox(THREE, W, 0.60, len, 0, 0.75, cz, '#31353b'));       // skirt
+    for (const [a, b] of zSegs(z0, z1))
+      trim.push(partBox(THREE, W, 0.60, b - a, 0, 0.75, (a + b) / 2, '#31353b')); // skirt
+    for (const dz of doorIn)
+      trim.push(partBox(THREE, W - 0.10, 0.24, 1.38, 0, 0.72, dz, '#31353b')); // door threshold
     for (const [a, b] of zSegs(z0 + 0.3, z1 - 0.3)) {                      // window band
       glass.push(partBox(THREE, W + 0.02, 0.70, b - a, 0, 2.10, (a + b) / 2, GLASS_COL));
     }
@@ -541,13 +554,16 @@ function buildTransit(THREE, kind, lod) {
   // underbelly
   trim.push(partBox(THREE, W - 0.30, 0.30, ART_LEN - 0.20, 0, 0.42, 0, '#191c20'));
 
-  // doors: the dark frame reads as the doorway once the leaves slide open —
-  // it lives in the `doors` geometry too (tagged aSlide 0 so it never
-  // slides) so a click on the open doorway hits it; each door is TWO glass
-  // leaves that slide apart along the body. Every part is tagged
+  // doors: the frame is a BORDER only (two posts + a top bar) so the
+  // open doorway is a real hole into the cabin, not a solid slab — it
+  // lives in the `doors` geometry too (tagged aSlide 0 so it never
+  // slides) so a click on the frame still hits it; each door is TWO
+  // glass leaves that slide apart along the body. Every part is tagged
   // per-vertex with aSlide (+/-1 = slide direction, 0 = static frame);
   // traffic.js instances it per vehicle and drives the opening with a
-  // per-instance aOpen attribute (see doorMat below).
+  // per-instance aOpen attribute (see doorMat below). The leaves are
+  // see-through glass (doorMat modulates alpha by aSlide); the frame
+  // stays opaque.
   const doors = [];
   const tagSlide = (g, v) => {
     const n = g.attributes.position.count;
@@ -558,8 +574,13 @@ function buildTransit(THREE, kind, lod) {
   };
   for (const z of doorZ) {
     for (const sx of [1, -1]) {
-      doors.push(tagSlide(partBox(THREE, 0.045, 1.90, 1.38,
-        sx * (W / 2 + 0.005), 1.62, z, '#22262b'), 0));
+      // border only: posts at the opening edges + a top bar — the centre
+      // stays clear so an open door shows the cabin, not a dark slab
+      for (const half of [1, -1])
+        doors.push(tagSlide(partBox(THREE, 0.045, 1.74, 0.10,
+          sx * (W / 2 + 0.005), 1.62, z + half * 0.64, '#22262b'), 0));
+      doors.push(tagSlide(partBox(THREE, 0.045, 0.12, 1.38,
+        sx * (W / 2 + 0.005), 2.55, z, '#22262b'), 0));
       for (const half of [1, -1]) {
         doors.push(tagSlide(partBox(THREE, 0.050, 1.74, 0.60,
           sx * (W / 2 + 0.02), 1.62, z + half * 0.31, '#8fb0c2'), half));
@@ -905,16 +926,27 @@ export function createModels(THREE) {
   // bus doors: busMat look + slide-open injection. Per-vertex aSlide (leaf
   // direction, baked by buildTransit) + per-INSTANCE aOpen (0..1, driven by
   // traffic.js): each leaf slides along the body z by aSlide * aOpen * 0.68.
+  // The leaves (aSlide != 0) are see-through glass: alpha is modulated by
+  // aSlide in the shader so the cabin shows through closed doors and the
+  // parked-open leaves alike, while the frame (aSlide == 0) stays opaque.
+  // depthWrite off so a leaf never culls the interior behind it.
   const doorMat = track(new THREE.MeshStandardMaterial({
-    vertexColors: true, roughness: 0.15, metalness: 0.10, envMapIntensity: 1.3,
+    vertexColors: true, transparent: true, depthWrite: false,
+    roughness: 0.15, metalness: 0.10, envMapIntensity: 1.3,
   }));
   doorMat.onBeforeCompile = (shader) => {
     shader.vertexShader = 'attribute float aSlide;\nattribute float aOpen;\n' +
+      'varying float vSlide;\n' +
       shader.vertexShader.replace('#include <begin_vertex>',
         '#include <begin_vertex>\n' +
+        'vSlide = aSlide;\n' +
         'transformed.z += aSlide * aOpen * 0.68;\n');
+    shader.fragmentShader = 'varying float vSlide;\n' +
+      shader.fragmentShader.replace('#include <color_fragment>',
+        '#include <color_fragment>\n' +
+        'if (vSlide != 0.0) diffuseColor.a *= 0.38;\n');
   };
-  doorMat.customProgramCacheKey = () => 'paj-bus-doors-v1';
+  doorMat.customProgramCacheKey = () => 'paj-bus-doors-v2';
   // transit glazing: transparent, glassy, see-through to the interior.
   // DoubleSide so it reads from inside the cabin too; depthWrite off so
   // the interior behind the far pane is not culled by the near pane.

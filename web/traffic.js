@@ -3058,6 +3058,9 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     nTram, 'traffic-trams-doors-rear');
   const doorMeshes = [trolDoorF, trolDoorR, tramDoorF, tramDoorR]
     .filter(Boolean);
+  // doorMat is transparent (see-through leaves): draw after the opaque
+  // interior like the glass, and don't let a leaf cast a solid shadow
+  for (const m of doorMeshes) { m.renderOrder = 3; m.castShadow = false; }
   // Route displays: one instanced plane per (mode, ref) showing that route's
   // OWN number (models.routeDisplay caches geometry + material per text).
   // Trams get one too: the display plane (y 2.60, z 9.06) fits the 18 m body.
@@ -4966,6 +4969,11 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     // InstancedMeshes (one instance per vehicle), so a raycast hit gives
     // { object, instanceId }; vehicleOf maps that back to the internal bus
     // object (feed it to vehicleInfo), or null when the hit is not a door.
+    // vehicleMeshes / vehicleOfMesh cover the second click path: through
+    // an open doorway the ray hits the far wall / floor / glass, not a
+    // door leaf (raycast ignores the shader slide, and the doorway
+    // centre is empty space). walk.js raycasts these too and gates the
+    // hit on vehicle-local position near a door opening.
     doorPick() {
       return {
         meshes: doorMeshes,
@@ -4973,6 +4981,23 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           for (let i = 0; i < nBuses; i++) {
             const b = buses[i];
             if ((b.doorMesh === object || b.doorMeshR === object) &&
+                b.mi === instanceId) return b;
+          }
+          return null;
+        },
+        vehicleMeshes: [trolPaint, trolTrim, trolStripe, trolPaintR,
+          trolTrimR, trolStripeR, trolGlass, trolGlassR, trolInt, trolIntR,
+          tramPaint, tramTrim, tramStripe, tramPaintR, tramTrimR,
+          tramStripeR, tramGlass, tramGlassR, tramInt, tramIntR]
+          .filter(Boolean),
+        vehicleOfMesh(object, instanceId) {
+          for (let i = 0; i < nBuses; i++) {
+            const b = buses[i];
+            if ((b.mesh === object || b.trimMesh === object ||
+                 b.stripeMesh === object || b.rearMesh === object ||
+                 b.rearTrimMesh === object || b.rearStripeMesh === object ||
+                 b.glassMesh === object || b.glassMeshR === object ||
+                 b.intMesh === object || b.intMeshR === object) &&
                 b.mi === instanceId) return b;
           }
           return null;
