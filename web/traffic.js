@@ -2041,10 +2041,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   }
 
   const nPeople = people.length;
-  // body/head/bag InstancedMeshes sharing the models.js person geometry and
-  // its walk-cycle material; ~30% carry a tote (the rest get a zero-scale
-  // bag matrix). Geometries/materials belong to models.js — never push them
-  // through makeInstanced().
+  // One InstancedMesh per person part (task 22d), sharing the models.js
+  // person geometries and their walk-cycle material; hidden parts get the
+  // zero-scale matrix (same trick the old bag mesh used). Geometries/
+  // materials belong to models.js — never push them through makeInstanced().
   const pers = models.person();
   const mkPersonMesh = (part, name) => {
     const mesh = new THREE.InstancedMesh(part.geometry, part.material, Math.max(nPeople, 1));
@@ -2056,31 +2056,65 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     group.add(mesh);
     return mesh;
   };
-  const bodyMesh = mkPersonMesh(pers.body, 'traffic-people-body');
+  const torsoMesh = mkPersonMesh(pers.torso, 'traffic-people-torso');
+  const armsMesh = mkPersonMesh(pers.arms, 'traffic-people-arms');
+  const legsMesh = mkPersonMesh(pers.legs, 'traffic-people-legs');
   const headMesh = mkPersonMesh(pers.head, 'traffic-people-head');
+  const hairMesh = mkPersonMesh(pers.hair, 'traffic-people-hair');
+  const skirtMesh = mkPersonMesh(pers.skirt, 'traffic-people-skirt');
   const bagMesh = mkPersonMesh(pers.bag, 'traffic-people-bags');
+  const backpackMesh = mkPersonMesh(pers.backpack, 'traffic-people-backpacks');
+  const hatMesh = mkPersonMesh(pers.hat, 'traffic-people-hats');
+  const umbrellaMesh = mkPersonMesh(pers.umbrella, 'traffic-people-umbrellas');
+  // Per-instance looks: muted clothing / trouser / hair palettes, skin and
+  // shirt for the rest. The flags decide which parts are visible (the rest
+  // collapse to zero scale in updatePeople). Heights via p.scale -> aScale.
+  const CLO = models.colors.clothing, TRS = models.colors.trousers,
+    HAI = models.colors.hairs, SKI = models.colors.skins,
+    SHI = models.colors.shirts, BAGS = models.colors.bags;
+  const pick = (arr) => arr[(rng() * arr.length) | 0];
   for (let i = 0; i < nPeople; i++) {
     const p = people[i];
-    p.bag = rng() < 0.3;
-    _col.set(models.colors.shirts[(rng() * models.colors.shirts.length) | 0]);
-    bodyMesh.setColorAt(i, _col);
-    _col.set(models.colors.skins[(rng() * models.colors.skins.length) | 0]);
+    // adults 0.90-1.13 (~1.60-2.01 m), ~8% children 0.68 (~1.21 m)
+    p.scale = rng() < 0.08 ? 0.68 : 0.90 + rng() * 0.23;
+    const top = pick(CLO);
+    p.coat = rng() < 0.2;       // long coat: torso AND arms in the coat colour
+    p.skirt = rng() < 0.15;     // skirt over the legs
+    p.hat = rng() < 0.12;       // cap, or a hood (torso colour) half the time
+    p.bag = rng() < 0.3;        // shoulder tote
+    p.backpack = rng() < 0.18;  // backpack, independent of the bag
+    p.umbrella = !p.backpack && rng() < 0.05; // never with a backpack
+    _col.set(top);
+    torsoMesh.setColorAt(i, _col);
+    _col.set(p.coat ? top : pick(SHI));
+    armsMesh.setColorAt(i, _col);
+    _col.set(pick(TRS));
+    legsMesh.setColorAt(i, _col);
+    _col.set(pick(SKI));
     headMesh.setColorAt(i, _col);
-    if (p.bag) {
-      _col.set(models.colors.bags[(rng() * models.colors.bags.length) | 0]);
-      bagMesh.setColorAt(i, _col);
-    }
+    _col.set(pick(HAI));
+    hairMesh.setColorAt(i, _col);
+    if (p.skirt) { _col.set(pick(CLO)); skirtMesh.setColorAt(i, _col); }
+    if (p.bag) { _col.set(pick(BAGS)); bagMesh.setColorAt(i, _col); }
+    if (p.backpack) { _col.set(pick(BAGS)); backpackMesh.setColorAt(i, _col); }
+    if (p.hat) { _col.set(rng() < 0.5 ? top : pick(CLO)); hatMesh.setColorAt(i, _col); }
+    if (p.umbrella) { _col.set(pick(CLO)); umbrellaMesh.setColorAt(i, _col); }
   }
-  if (bodyMesh.instanceColor) bodyMesh.instanceColor.needsUpdate = true;
-  if (headMesh.instanceColor) headMesh.instanceColor.needsUpdate = true;
-  if (bagMesh.instanceColor) bagMesh.instanceColor.needsUpdate = true;
+  for (const m of [torsoMesh, armsMesh, legsMesh, headMesh, hairMesh,
+    skirtMesh, bagMesh, backpackMesh, hatMesh, umbrellaMesh]) {
+    if (m.instanceColor) m.instanceColor.needsUpdate = true;
+  }
   // walk-cycle attributes: walkers move (aMove=1), people waiting at the
-  // stops stand and sway (aMove=0); phase/frequency from the old bob params
+  // stops stand and sway (aMove=0). Stride is matched to speed so the feet
+  // do not slide: step length 0.75 m at scale 1, one cycle = two steps ->
+  // freq = 2*PI*speed / (2*0.75*scale) = 4.19 * speed / scale. Waiters keep
+  // their old bob frequency (idle sway only).
   pers.fill(nPeople, (i, rec) => {
     const p = people[i];
     rec.phase = p.phase;
-    rec.freq = p.bobF;
+    rec.freq = p.wait ? p.bobF : 4.19 * p.speed / (p.scale || 1);
     rec.move = p.wait ? 0 : 1;
+    rec.scale = p.scale || 1;
   });
 
   let simTime = 0;
@@ -2374,17 +2408,26 @@ export function createTraffic(THREE, scene, data, opts = {}) {
             : en.phase === 2 ? 0 : Math.max(0, en.tf);
         }
       }
-      // the walk shader adds the vertical bob / idle sway (aMove/aPhase)
+      // the walk shader adds the vertical bob / idle sway (aMove/aPhase);
+      // hidden parts (no bag/skirt/hat/...) collapse to the zero matrix
       _m.makeRotationY(yawD);
       if (scale < 1) _m.scale(_bv.set(scale, scale, scale));
       _m.setPosition(px, py, pz);
-      bodyMesh.setMatrixAt(i, _m);
+      torsoMesh.setMatrixAt(i, _m);
+      armsMesh.setMatrixAt(i, _m);
+      legsMesh.setMatrixAt(i, _m);
       headMesh.setMatrixAt(i, _m);
+      hairMesh.setMatrixAt(i, p.hat ? _mZero : _m);
+      skirtMesh.setMatrixAt(i, p.skirt ? _m : _mZero);
       bagMesh.setMatrixAt(i, p.bag ? _m : _mZero);
+      backpackMesh.setMatrixAt(i, p.backpack ? _m : _mZero);
+      hatMesh.setMatrixAt(i, p.hat ? _m : _mZero);
+      umbrellaMesh.setMatrixAt(i, p.umbrella ? _m : _mZero);
     }
-    bodyMesh.instanceMatrix.needsUpdate = true;
-    headMesh.instanceMatrix.needsUpdate = true;
-    bagMesh.instanceMatrix.needsUpdate = true;
+    for (const m of [torsoMesh, armsMesh, legsMesh, headMesh, hairMesh,
+      skirtMesh, bagMesh, backpackMesh, hatMesh, umbrellaMesh]) {
+      m.instanceMatrix.needsUpdate = true;
+    }
   }
 
   // -------------------------------------------------------------- pavements

@@ -274,7 +274,8 @@ export function createWalkMode(opts) {
   // ---------------------------------------------------- avatar (person model)
   const models = createModels(THREE);
   const pers = models.person();
-  pers.fill(1, (i, rec) => { rec.phase = 0.7; rec.freq = 6.2; rec.move = 1; rec.scale = 1; });
+  // stride matched to the walk speed (1.4 m/s): freq = 4.19 * speed
+  pers.fill(1, (i, rec) => { rec.phase = 0.7; rec.freq = 4.19 * 1.4; rec.move = 1; rec.scale = 1; });
 
   const root = new THREE.Group();
   root.name = 'walk-avatar';
@@ -296,9 +297,11 @@ export function createWalkMode(opts) {
     root.add(m);
     animGeoms.push(part.geometry);
   }
-  addPart(pers.body, models.colors.shirts[3] || '#4a6fa5');
+  addPart(pers.torso, models.colors.shirts[3] || '#4a6fa5');
+  addPart(pers.arms, models.colors.shirts[3] || '#4a6fa5');
+  addPart(pers.legs, models.colors.trousers[0] || '#2a2d38');
   addPart(pers.head, models.colors.skins[1] || '#e0b090');
-  addPart(pers.bag, models.colors.bags[0] || '#8a5a3b');
+  addPart(pers.hair, models.colors.hairs[2] || '#3d2c20');
 
   // ---------------------------------------------------- spawn
   // pavement south of Strada Pajurei where trolleybus route 86 turns around
@@ -319,7 +322,7 @@ export function createWalkMode(opts) {
   let yaw = spawnYaw;
   let orbitYaw = spawnYaw + Math.PI; // camera behind the shoulder
   let pitch = 0, dist = 3, snapNext = false;
-  let animMove = 0, animFreq = 6.2, dbgElapsed = 0;
+  let animMove = 0, animFreq = 4.19 * 1.4, dbgElapsed = 0;
   const lookTarget = new THREE.Vector3();
   const camWant = new THREE.Vector3();
   const lookWant = new THREE.Vector3();
@@ -447,7 +450,8 @@ export function createWalkMode(opts) {
       dY = Math.max(-maxTurn, Math.min(maxTurn, dY));
       yaw += dY;
       animMove = 1;
-      animFreq = run ? 9.5 : 6.2;
+      // stride matched to the current speed (walk 1.4, run 3.5 m/s)
+      animFreq = run ? 4.19 * 3.5 : 4.19 * 1.4;
     } else {
       animMove = 0; // keep the last frequency
     }

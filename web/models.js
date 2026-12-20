@@ -88,6 +88,42 @@ const SKIN_COLORS = [
 
 const BAG_COLORS = ['#3a2f28', '#7a1f1f', '#1f3a5c', '#4a4438', '#20242a'];
 
+// People clothing (task 22d): muted everyday colours. Every person part is
+// painted white and tinted per instance (setColorAt); torso/arms pick from
+// CLOTHING_COLORS (a coat re-picks from the same palette), legs from
+// TROUSER_COLORS, hair from HAIR_COLORS. Skirts, hats and umbrellas also pick
+// from CLOTHING_COLORS (hats may instead take the torso colour = a hood).
+const CLOTHING_COLORS = [
+  '#5c6b7a', // slate
+  '#6f7455', // olive
+  '#33415e', // navy
+  '#6e2f3a', // burgundy
+  '#84888d', // grey
+  '#c9bda6', // beige
+  '#2f5d5a', // dark teal
+  '#3c3f45', // charcoal
+  '#e6e1d6', // off-white
+  '#9c5233', // rust
+  '#5c4057', // plum
+];
+
+const TROUSER_COLORS = [
+  '#232b3d', // dark navy
+  '#33363b', // charcoal
+  '#5c6066', // grey
+  '#4a3c30', // brown
+  '#1e2023', // black
+  '#8d7f5c', // khaki
+];
+
+const HAIR_COLORS = [
+  '#b8b4ac', '#8a8580',             // greys
+  '#221d1a',                        // black
+  '#3d2c20', '#5a4632',             // browns
+  '#a5813e',                        // blond
+  '#7a3b2e',                        // red
+];
+
 // Livery: trolleybuses are Bucharest green with a white stripe (bodyCol
 // below + white stripe geometry), so TROLLEY_STRIPES is kept only as the
 // generic accent palette. Trams ride on a white body with a per-instance
@@ -543,32 +579,59 @@ function buildTransit(THREE, kind, lod) {
 // ------------------------------------------------------------------ people
 
 // Vertex-shader walk cycle (no skeleton). Injected into a Lambert material;
-// per-vertex aPivot/aSwing, per-instance aPhase/aFreq/aMove/aScale.
+// per-vertex aPivot/aPivot2 (vec3) + aLimb (vec4: x=swing, y=knee, z=head,
+// w=torso), per-instance aPhase/aFreq/aMove/aScale. Every person geometry
+// must carry ALL of them (zeros where a part does not move) or the compile
+// fails. NOTE: the scalars are packed into ONE vec4 because the attribute
+// budget is tight — instanceMatrix (mat4) alone eats 4 locations, and
+// SwiftShader rejects programs above ~16 attribute slots.
 function makeWalkInjector(personUniforms) {
   return function injectWalk(shader) {
     shader.uniforms.uTime = personUniforms.uTime;
     let vs = shader.vertexShader;
-    vs = 'attribute vec3 aPivot;\nattribute float aSwing;\n' +
+    vs = 'attribute vec3 aPivot;\nattribute vec3 aPivot2;\nattribute vec4 aLimb;\n' +
       'attribute float aPhase;\nattribute float aFreq;\nattribute float aMove;\nattribute float aScale;\n' +
       'uniform float uTime;\n' + vs;
     // rotate object normals with the limb swing (only lit materials have this chunk)
     if (vs.includes('#include <beginnormal_vertex>')) {
       vs = vs.replace('#include <beginnormal_vertex>',
         'vec3 objectNormal = vec3( normal );\n' +
-        'float waN = aSwing * sin(uTime * aFreq + aPhase) * aMove;\n' +
+        'float waN = aLimb.x * sin(uTime * aFreq + aPhase) * aMove;\n' +
         'float wcN = cos(waN), wsN = sin(waN);\n' +
         'objectNormal = vec3(objectNormal.x, wcN * objectNormal.y - wsN * objectNormal.z, wsN * objectNormal.y + wcN * objectNormal.z);\n' +
         '#ifdef USE_TANGENT\nvec3 objectTangent = vec3( tangent.xyz );\n#endif');
     }
     vs = vs.replace('#include <begin_vertex>',
       'vec3 transformed = vec3( position );\n' +
-      'float waP = aSwing * sin(uTime * aFreq + aPhase) * aMove;\n' +
+      // torso counter-yaw around the vertical axis through (0, 1.20, 0),
+      // opposite phase to the legs; applied BEFORE the limb swing
+      'float ta = 0.10 * aLimb.w * sin(uTime * aFreq + aPhase + 1.5708) * aMove;\n' +
+      'float tc = cos(ta), ts = sin(ta);\n' +
+      'vec3 tp = transformed - vec3(0.0, 1.20, 0.0);\n' +
+      'transformed = vec3(tc * tp.x + ts * tp.z, tp.y, -ts * tp.x + tc * tp.z) + vec3(0.0, 1.20, 0.0);\n' +
+      // idle head turn around the neck pivot (aPivot); zero while walking
+      'float ha = 0.15 * aLimb.z * (1.0 - aMove) * sin(uTime * 0.7 + aPhase * 2.0);\n' +
+      'float hc = cos(ha), hs = sin(ha);\n' +
+      'vec3 hp = transformed - aPivot;\n' +
+      'transformed = vec3(hc * hp.x + hs * hp.z, hp.y, -hs * hp.x + hc * hp.z) + aPivot;\n' +
+      // limb swing around aPivot in the YZ plane (the main gait motion)
+      'float waP = aLimb.x * sin(uTime * aFreq + aPhase) * aMove;\n' +
       'float wcP = cos(waP), wsP = sin(waP);\n' +
       'vec3 pv = transformed - aPivot;\n' +
       'transformed = vec3(pv.x, wcP * pv.y - wsP * pv.z, wsP * pv.y + wcP * pv.z) + aPivot;\n' +
+      // knee bend (aLimb.y = 1, lower leg only): rotate around aPivot2 in
+      // the same YZ-plane convention. The person faces +Z, so a positive
+      // swing angle moves the foot towards -Z (backwards): the shin bends
+      // (trails) while the leg swings FORWARD, i.e. when sin(phase) *
+      // sign(swing) < 0, and straightens through the stance phase. Feet stay
+      // near the ground because the swing pivot is still the hip.
+      'float ka = 0.9 * aLimb.y * max(0.0, -sin(uTime * aFreq + aPhase) * sign(aLimb.x));\n' +
+      'float kc = cos(ka), ks = sin(ka);\n' +
+      'vec3 kp = transformed - aPivot2;\n' +
+      'transformed = vec3(kp.x, kc * kp.y - ks * kp.z, ks * kp.y + kc * kp.z) + aPivot2;\n' +
       // vertical bob for torso/head (limbs keep their feet near the ground),
       // plus a subtle idle sway while standing (aMove = 0)
-      'float bobW = clamp(1.0 - abs(aSwing) * 3.0, 0.0, 1.0);\n' +
+      'float bobW = clamp(1.0 - abs(aLimb.x) * 3.0, 0.0, 1.0);\n' +
       'float bob = abs(sin(uTime * aFreq + aPhase)) * bobW * aMove;\n' +
       'transformed.y += (0.030 * bob + 0.010 * (1.0 - aMove) * (0.5 + 0.5 * sin(uTime * 1.7 + aPhase * 2.0))) * aScale;\n' +
       'transformed *= aScale;');
@@ -576,81 +639,175 @@ function makeWalkInjector(personUniforms) {
   };
 }
 
-// Tag a geometry with the limb attributes (pivot + swing amplitude in rad).
-function limbTag(g, THREE, pivot, swing) {
+// Tag a geometry with every per-vertex attribute the walk shader reads.
+// pivot/swing: main limb swing (YZ-plane rotation around pivot, amplitude in
+// rad -> aLimb.x). knee: 1 marks lower-leg vertices, which bend around
+// pivot2 (aLimb.y). head: 1 marks head/hair/hat (idle yaw around aPivot =
+// neck; aLimb.z). torso: 1 marks torso/arms (counter-yaw around (0, 1.20,
+// 0); aLimb.w). Parts that do not bend use zero values; every geometry MUST
+// end up with all the attributes.
+function limbTag(g, THREE, pivot, swing, knee, head, torso, pivot2) {
   const n = g.attributes.position.count;
   const piv = new Float32Array(n * 3);
-  const sw = new Float32Array(n);
+  const piv2 = new Float32Array(n * 3);
+  const limb = new Float32Array(n * 4);
+  const p2 = pivot2 || [0, 0, 0];
   for (let i = 0; i < n; i++) {
     piv[i * 3] = pivot[0]; piv[i * 3 + 1] = pivot[1]; piv[i * 3 + 2] = pivot[2];
-    sw[i] = swing;
+    piv2[i * 3] = p2[0]; piv2[i * 3 + 1] = p2[1]; piv2[i * 3 + 2] = p2[2];
+    limb[i * 4] = swing;
+    limb[i * 4 + 1] = knee || 0;
+    limb[i * 4 + 2] = head || 0;
+    limb[i * 4 + 3] = torso || 0;
   }
   g.setAttribute('aPivot', new THREE.BufferAttribute(piv, 3));
-  g.setAttribute('aSwing', new THREE.BufferAttribute(sw, 1));
+  g.setAttribute('aPivot2', new THREE.BufferAttribute(piv2, 3));
+  g.setAttribute('aLimb', new THREE.BufferAttribute(limb, 4));
   return g;
 }
 
-function buildPersonBody(THREE) {
-  const shirt = '#ffffff';   // tinted per instance (setColorAt)
-  const trousers = '#2a2d38';
-  const shoe = '#26221e';
-  const parts = [];
+// Part builders (task 22d). Every part is painted neutral white so
+// setColorAt can tint it per instance; baked non-white details (shoes,
+// straps) act as dark multipliers under any tint. Proportions at scale 1:
+// ~1.78 m tall, head 0.24 m (~7.5 heads), legs ~half the height.
 
-  // legs (hip pivot, swing +-0.42 rad) + shoes
-  for (const sx of [1, -1]) {
-    const swing = sx > 0 ? 0.42 : -0.42;
-    const leg = new THREE.CylinderGeometry(0.075, 0.055, 0.86, 7);
-    leg.translate(sx * 0.095, 0.49, 0);
-    paintGeom(leg, THREE, trousers);
-    parts.push(limbTag(leg, THREE, [sx * 0.095, 0.92, 0], swing));
-
-    const sh = partBox(THREE, 0.09, 0.06, 0.24, sx * 0.095, 0.05, 0.045, shoe);
-    parts.push(limbTag(sh, THREE, [sx * 0.095, 0.92, 0], swing));
-  }
-  // hips + torso (tapered towards the shoulders) + shoulder balls
-  const hips = partBox(THREE, 0.30, 0.16, 0.20, 0, 0.97, 0, trousers);
-  parts.push(limbTag(hips, THREE, [0, 0.92, 0], 0));
-
-  const torso = new THREE.BoxGeometry(0.34, 0.48, 0.22);
-  {
-    const p = torso.attributes.position;
-    for (let i = 0; i < p.count; i++) {
-      if (p.getY(i) > 0) { p.setX(i, p.getX(i) * 0.86); p.setZ(i, p.getZ(i) * 0.86); }
-    }
-  }
-  torso.translate(0, 1.26, 0);
-  paintGeom(torso, THREE, shirt);
-  parts.push(limbTag(torso, THREE, [0, 1.2, 0], 0));
-
+function buildPersonTorso(THREE) {
+  // rounded torso: 8-sided cylinder, wider at the hips (0.34) than at the
+  // shoulders (0.29), squashed in Z + shoulder balls. Tint = clothing colour
+  // (or coat colour). Pivot (0, 1.20, 0), no swing, aTorso = 1 (counter-yaw).
+  const torso = new THREE.CylinderGeometry(0.145, 0.17, 0.55, 8);
+  torso.scale(1, 1, 0.68);
+  torso.translate(0, 1.22, 0);
+  paintGeom(torso, THREE, '#ffffff');
+  limbTag(torso, THREE, [0, 1.20, 0], 0, 0, 0, 1);
+  const parts = [torso];
   for (const sx of [1, -1]) {
     const ball = new THREE.SphereGeometry(0.055, 6, 4);
     ball.translate(sx * 0.19, 1.46, 0);
-    paintGeom(ball, THREE, shirt);
-    parts.push(limbTag(ball, THREE, [0, 1.2, 0], 0));
-  }
-  // arms (shoulder pivot, opposite swing to the same-side leg)
-  for (const sx of [1, -1]) {
-    const swing = sx > 0 ? 0.30 : -0.30;
-    const arm = new THREE.CylinderGeometry(0.048, 0.040, 0.56, 6);
-    arm.translate(sx * 0.235, 1.16, 0);
-    paintGeom(arm, THREE, shirt);
-    parts.push(limbTag(arm, THREE, [sx * 0.235, 1.44, 0], swing));
+    paintGeom(ball, THREE, '#ffffff');
+    limbTag(ball, THREE, [0, 1.20, 0], 0, 0, 0, 1);
+    parts.push(ball);
   }
   return mergeParts(parts);
 }
 
+function buildPersonArms(THREE) {
+  // both arms + hands. Swing is OPPOSITE to the same-side leg (the old code
+  // had them ipsilateral despite the comment); the bag/umbrella hang from
+  // the right hand and share its amplitude. Tint = shirt (or coat) colour.
+  const parts = [];
+  for (const sx of [1, -1]) {
+    const swing = sx > 0 ? -0.30 : 0.30;
+    const arm = new THREE.CylinderGeometry(0.048, 0.040, 0.56, 6);
+    arm.translate(sx * 0.235, 1.16, 0);
+    paintGeom(arm, THREE, '#ffffff');
+    limbTag(arm, THREE, [sx * 0.235, 1.44, 0], swing, 0, 0, 1);
+    const hand = new THREE.SphereGeometry(0.045, 6, 4);
+    hand.translate(sx * 0.235, 0.87, 0);
+    paintGeom(hand, THREE, '#ffffff');
+    limbTag(hand, THREE, [sx * 0.235, 1.44, 0], swing, 0, 0, 1);
+    parts.push(arm, hand);
+  }
+  return mergeParts(parts);
+}
+
+function buildPersonLegs(THREE) {
+  // hips + two-segment legs + shoes. Upper leg: hip (0.92) -> knee (0.47);
+  // lower leg + shoe carry aKnee = 1 and bend around the knee pivot. Tint =
+  // trouser colour; the shoes stay baked dark (dark multiplier under any
+  // tint). Hip x = +/-0.095.
+  const parts = [];
+  for (const sx of [1, -1]) {
+    const swing = sx > 0 ? 0.42 : -0.42;
+    const knee = [sx * 0.095, 0.47, 0];
+    const upper = new THREE.CylinderGeometry(0.075, 0.060, 0.45, 7);
+    upper.translate(sx * 0.095, 0.695, 0);
+    paintGeom(upper, THREE, '#ffffff');
+    limbTag(upper, THREE, [sx * 0.095, 0.92, 0], swing, 0, 0, 0, knee);
+    const lower = new THREE.CylinderGeometry(0.060, 0.045, 0.42, 7);
+    lower.translate(sx * 0.095, 0.26, 0);
+    paintGeom(lower, THREE, '#ffffff');
+    limbTag(lower, THREE, [sx * 0.095, 0.92, 0], swing, 1, 0, 0, knee);
+    const shoe = partBox(THREE, 0.09, 0.06, 0.24, sx * 0.095, 0.05, 0.045, '#26221e');
+    limbTag(shoe, THREE, [sx * 0.095, 0.92, 0], swing, 1, 0, 0, knee);
+    parts.push(upper, lower, shoe);
+  }
+  const hips = partBox(THREE, 0.30, 0.14, 0.20, 0, 0.95, 0, '#ffffff');
+  limbTag(hips, THREE, [0, 0.92, 0], 0);
+  parts.push(hips);
+  return mergeParts(parts);
+}
+
 function buildPersonHead(THREE) {
-  const head = new THREE.IcosahedronGeometry(0.105, 1);
+  // neck + head only (hair is a separate part now). Tint = skin colour.
+  // Pivot = neck (0, 1.52, 0), aHead = 1 (idle yaw).
+  const neck = new THREE.CylinderGeometry(0.045, 0.05, 0.09, 6);
+  neck.translate(0, 1.52, 0);
+  paintGeom(neck, THREE, '#ffffff');
+  limbTag(neck, THREE, [0, 1.52, 0], 0, 0, 1);
+  const head = new THREE.IcosahedronGeometry(0.11, 1);
   head.scale(1, 1.12, 1.02);
-  head.translate(0, 1.605, 0);
-  paintGeom(head, THREE, '#ffffff'); // tinted per instance (skin)
-  const hair = new THREE.IcosahedronGeometry(0.112, 1);
+  head.translate(0, 1.64, 0);
+  paintGeom(head, THREE, '#ffffff');
+  limbTag(head, THREE, [0, 1.52, 0], 0, 0, 1);
+  return mergeParts([neck, head]);
+}
+
+function buildPersonHair(THREE) {
+  // hair cap; tint = hair colour. Zeroed per instance when a hat is worn.
+  const hair = new THREE.IcosahedronGeometry(0.115, 1);
   hair.scale(1.04, 0.82, 1.04);
-  hair.translate(0, 1.645, -0.012);
-  paintGeom(hair, THREE, '#241a12');
-  const g = mergeParts([head, hair]);
-  // same attributes as the body (material shader expects them); no swing
-  return limbTag(g, THREE, [0, 1.5, 0], 0);
+  hair.translate(0, 1.675, -0.012);
+  paintGeom(hair, THREE, '#ffffff');
+  return limbTag(hair, THREE, [0, 1.52, 0], 0, 0, 1);
+}
+
+function buildPersonSkirt(THREE) {
+  // cone from the waist down over the thighs; tint = muted clothing colour.
+  // The legs part stays visible underneath (calves + shoes below the hem).
+  const skirt = new THREE.CylinderGeometry(0.14, 0.26, 0.42, 8);
+  skirt.translate(0, 0.74, 0);
+  paintGeom(skirt, THREE, '#ffffff');
+  return limbTag(skirt, THREE, [0, 0.92, 0], 0);
+}
+
+function buildPersonBackpack(THREE) {
+  // box on the back + two strap boxes; tint = bag colour.
+  const parts = [
+    partBox(THREE, 0.28, 0.38, 0.16, 0, 1.18, -0.26, '#ffffff'),
+    partBox(THREE, 0.05, 0.34, 0.05, 0.10, 1.30, -0.14, '#3a2f28'),
+    partBox(THREE, 0.05, 0.34, 0.05, -0.10, 1.30, -0.14, '#3a2f28'),
+  ];
+  const g = mergeParts(parts);
+  return limbTag(g, THREE, [0, 1.20, 0], 0);
+}
+
+function buildPersonHat(THREE) {
+  // flat cap + brim; tint = muted colour (or the torso colour = a hood).
+  // Zeroed per instance when no hat is worn; hair stays visible otherwise.
+  const cap = new THREE.CylinderGeometry(0.13, 0.16, 0.09, 8);
+  cap.translate(0, 1.74, 0);
+  paintGeom(cap, THREE, '#ffffff');
+  limbTag(cap, THREE, [0, 1.52, 0], 0, 0, 1);
+  const brim = new THREE.CylinderGeometry(0.17, 0.17, 0.02, 10);
+  brim.translate(0, 1.70, 0);
+  paintGeom(brim, THREE, '#ffffff');
+  limbTag(brim, THREE, [0, 1.52, 0], 0, 0, 1);
+  return mergeParts([cap, brim]);
+}
+
+function buildPersonUmbrella(THREE) {
+  // pole + canopy held in the RIGHT hand: pivot = right shoulder, swing 0
+  // (static — it must not swing with the arm). Tint = muted colour.
+  const pole = new THREE.CylinderGeometry(0.012, 0.012, 1.1, 5);
+  pole.translate(0.30, 1.05, 0.02);
+  paintGeom(pole, THREE, '#3a2f28');
+  limbTag(pole, THREE, [0.235, 1.44, 0], 0);
+  const canopy = new THREE.ConeGeometry(0.42, 0.16, 8);
+  canopy.translate(0.30, 1.62, 0.02);
+  paintGeom(canopy, THREE, '#ffffff');
+  limbTag(canopy, THREE, [0.235, 1.44, 0], 0);
+  return mergeParts([pole, canopy]);
 }
 
 function buildPersonBag(THREE) {
@@ -679,17 +836,17 @@ export function createModels(THREE) {
   const lampHead = track(new THREE.MeshBasicMaterial({ color: '#ffe9b8', toneMapped: false }));
   const lampTail = track(new THREE.MeshBasicMaterial({ color: '#ff5030', toneMapped: false }));
 
-  // person material: Lambert + walk-cycle injection; body/head/bag share it
-  // (bag geometry gets harmless zero limb attributes).
+  // person material: Lambert + walk-cycle injection; all person parts share
+  // it (every geometry carries the full set of per-vertex attributes).
   const injectWalk = makeWalkInjector(personUniforms);
   const personMat = track(new THREE.MeshLambertMaterial({ vertexColors: true }));
   personMat.onBeforeCompile = injectWalk;
-  personMat.customProgramCacheKey = () => 'paj-person-walk-v1';
+  personMat.customProgramCacheKey = () => 'paj-person-walk-v2';
   const personDepth = track(new THREE.MeshDepthMaterial({
     depthPacking: THREE.RGBADepthPacking,
   }));
   personDepth.onBeforeCompile = injectWalk;
-  personDepth.customProgramCacheKey = () => 'paj-person-depth-walk-v1';
+  personDepth.customProgramCacheKey = () => 'paj-person-depth-walk-v2';
 
   // route-number display textures/materials, cached per text
   const routeTextures = new Map();
@@ -749,16 +906,25 @@ export function createModels(THREE) {
 
   // ------------------------------------------------------------- person
   function person() {
-    const bodyGeom = track(buildPersonBody(THREE));
+    const torsoGeom = track(buildPersonTorso(THREE));
+    const armsGeom = track(buildPersonArms(THREE));
+    const legsGeom = track(buildPersonLegs(THREE));
     const headGeom = track(buildPersonHead(THREE));
+    const hairGeom = track(buildPersonHair(THREE));
+    const skirtGeom = track(buildPersonSkirt(THREE));
+    const backpackGeom = track(buildPersonBackpack(THREE));
+    const hatGeom = track(buildPersonHat(THREE));
+    const umbrellaGeom = track(buildPersonUmbrella(THREE));
     const bagGeom = track(buildPersonBag(THREE));
     // the tote hangs from the RIGHT hand, so it swings with the right arm:
-    // same shoulder pivot + amplitude (see buildPersonBody, sx > 0 arm)
-    limbTag(bagGeom, THREE, [0.235, 1.44, 0], 0.30);
+    // same shoulder pivot + amplitude (see buildPersonArms, sx > 0 arm)
+    limbTag(bagGeom, THREE, [0.235, 1.44, 0], -0.30);
 
     // safe defaults until fill() runs: standing, full height. Plain
     // per-vertex attributes (constant) so they work for any instance count;
-    // fill() replaces them on body+head with InstancedBufferAttributes.
+    // fill() replaces them on ALL geometries with InstancedBufferAttributes.
+    const allGeoms = [torsoGeom, armsGeom, legsGeom, headGeom, hairGeom,
+      skirtGeom, backpackGeom, hatGeom, umbrellaGeom, bagGeom];
     const defaults = (geom) => {
       const n = geom.attributes.position.count;
       const mk = (v) => new THREE.BufferAttribute(new Float32Array(n).fill(v), 1);
@@ -767,16 +933,17 @@ export function createModels(THREE) {
       geom.setAttribute('aMove', mk(0));
       geom.setAttribute('aScale', mk(1));
     };
-    defaults(bodyGeom);
-    defaults(headGeom);
-    defaults(bagGeom); // stand-still, full height, until a fill() covers it
+    for (const g of allGeoms) defaults(g);
 
-    const body = { geometry: bodyGeom, material: personMat };
-    const head = { geometry: headGeom, material: personMat };
-    const bag = { geometry: bagGeom, material: personMat };
+    const part = (geometry) => ({ geometry, material: personMat });
+    const torso = part(torsoGeom);
+    // `body` keeps the old name for any other caller: torso + shoulders,
+    // the same geometry as `torso`.
+    const body = torso;
 
-    // fill(count, fn): create the per-instance walk attributes on body+head.
-    // fn(i, rec) may set rec.phase / rec.freq / rec.move / rec.scale.
+    // fill(count, fn): create the per-instance walk attributes on ALL
+    // geometries. fn(i, rec) may set rec.phase / rec.freq / rec.move /
+    // rec.scale.
     function fill(count, fn) {
       const n = Math.max(1, count | 0);
       const ph = new Float32Array(n);
@@ -789,7 +956,7 @@ export function createModels(THREE) {
         if (fn) fn(i, rec);
         ph[i] = rec.phase; fq[i] = rec.freq; mv[i] = rec.move; sc[i] = rec.scale;
       }
-      for (const geom of [bodyGeom, headGeom, bagGeom]) {
+      for (const geom of allGeoms) {
         geom.setAttribute('aPhase', new THREE.InstancedBufferAttribute(ph, 1));
         geom.setAttribute('aFreq', new THREE.InstancedBufferAttribute(fq, 1));
         geom.setAttribute('aMove', new THREE.InstancedBufferAttribute(mv, 1));
@@ -797,7 +964,13 @@ export function createModels(THREE) {
       }
     }
 
-    return { body, head, bag, fill, depthMaterial: personDepth, uniforms: personUniforms };
+    return {
+      body, head: part(headGeom), bag: part(bagGeom), fill,
+      depthMaterial: personDepth, uniforms: personUniforms,
+      torso, arms: part(armsGeom), legs: part(legsGeom), hair: part(hairGeom),
+      skirt: part(skirtGeom), backpack: part(backpackGeom), hat: part(hatGeom),
+      umbrella: part(umbrellaGeom),
+    };
   }
 
   // ------------------------------------------------------------- api
@@ -815,6 +988,7 @@ export function createModels(THREE) {
     materials: { car: carMat, bus: busMat, person: personMat, lampHead, lampTail },
     colors: {
       cars: CAR_COLORS, shirts: SHIRT_COLORS, skins: SKIN_COLORS, bags: BAG_COLORS,
+      clothing: CLOTHING_COLORS, trousers: TROUSER_COLORS, hairs: HAIR_COLORS,
       trolleyStripes: TROLLEY_STRIPES, tram: TRAM_COLORS,
     },
     carStyles: CAR_STYLE_NAMES.slice(),
