@@ -30,6 +30,7 @@ import { LineGeometry } from 'three/addons/lines/LineGeometry.js';
 import { LineSegments2 } from 'three/addons/lines/LineSegments2.js';
 import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { createVegetation } from './vegetation.js';
 import { createModels } from './models.js';
 
@@ -679,9 +680,9 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     return mesh;
   }
 
-  // Vehicle / person models + their materials (PBR for cars and transit,
-  // Lambert + walk-cycle shader for people) come from models.js; it owns
-  // every geometry/material it creates, disposed via models.dispose().
+  // Vehicle models + their materials (PBR for cars and transit) come from
+  // models.js; it owns every geometry/material it creates, disposed via
+  // models.dispose(). People are BoneDry GLB walkers (see WALKER_VARIANTS).
   const models = createModels(THREE);
   const poleMat = new THREE.MeshLambertMaterial({ color: '#4a555c' });
   // contact wires: screen-space px lines (thin dark strands, not pipes)
@@ -2389,91 +2390,84 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   }
 
   const nPeople = people.length;
-  // One InstancedMesh per person part (task 22d), sharing the models.js
-  // person geometries and their walk-cycle material; hidden parts get the
-  // zero-scale matrix (same trick the old bag mesh used). Geometries/
-  // materials belong to models.js — never push them through makeInstanced().
-  const pers = models.person();
-  const mkPersonMesh = (part, name) => {
-    const mesh = new THREE.InstancedMesh(part.geometry, part.material, Math.max(nPeople, 1));
-    mesh.name = name;
-    mesh.count = nPeople;
-    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    mesh.frustumCulled = false;
-    mesh.castShadow = true;
-    // Walk-cycle depth material: without it the shadow pass uses the
-    // default depth material, which ignores the shader walk cycle and
-    // aScale, so every person casts a static full-size (adult) shadow.
-    mesh.customDepthMaterial = pers.depthMaterial;
-    group.add(mesh);
-    return mesh;
-  };
-  const torsoMesh = mkPersonMesh(pers.torso, 'traffic-people-torso');
-  const armsMesh = mkPersonMesh(pers.arms, 'traffic-people-arms');
-  const legsMesh = mkPersonMesh(pers.legs, 'traffic-people-legs');
-  const headMesh = mkPersonMesh(pers.head, 'traffic-people-head');
-  const hairMesh = mkPersonMesh(pers.hair, 'traffic-people-hair');
-  const skirtMesh = mkPersonMesh(pers.skirt, 'traffic-people-skirt');
-  const bagMesh = mkPersonMesh(pers.bag, 'traffic-people-bags');
-  const backpackMesh = mkPersonMesh(pers.backpack, 'traffic-people-backpacks');
-  const hatMesh = mkPersonMesh(pers.hat, 'traffic-people-hats');
-  const umbrellaMesh = mkPersonMesh(pers.umbrella, 'traffic-people-umbrellas');
-  // Per-instance looks: muted clothing / trouser / hair palettes, skin and
-  // shirt for the rest. The flags decide which parts are visible (the rest
-  // collapse to zero scale in updatePeople). Heights via p.scale -> aScale.
-  const CLO = models.colors.clothing, TRS = models.colors.trousers,
-    HAI = models.colors.hairs, SKI = models.colors.skins,
-    SHI = models.colors.shirts, BAGS = models.colors.bags;
-  const pick = (arr) => arr[(rng() * arr.length) | 0];
+  // Street people are BoneDry-generated walkers (web/humans/*.glb, copies of
+  // humans/*.glb — the docroot is web/). Each person gets a cloned skinned
+  // mesh + AnimationMixer of one of the three variants; updatePeople only
+  // records pose/speed per person, renderPeople() (below) drives the
+  // clones. The clips are in-place loops baked at 1.30 / 0.78 / 1.95 m/s;
+  // playback rate = actual speed / baked speed, frozen while waiting or
+  // hidden (riding / inside). GLBs face +X; the traffic yaw convention
+  // faces +Z, so each model gets a fixed -PI/2 yaw offset (as walk.js).
+  const WALKER_VARIANTS = [
+    { url: 'humans/walker_casual.glb', baked: 1.30, weight: 0.5 },
+    { url: 'humans/walker_heavy.glb', baked: 0.78, weight: 0.25 },
+    { url: 'humans/walker_brisk.glb', baked: 1.95, weight: 0.25 },
+  ];
   for (let i = 0; i < nPeople; i++) {
     const p = people[i];
     // adults 0.90-1.13 (~1.60-2.01 m), ~8% children 0.68 (~1.21 m)
     p.scale = rng() < 0.08 ? 0.68 : 0.90 + rng() * 0.23;
-    const top = pick(CLO);
-    p.coat = rng() < 0.2;       // long coat: torso AND arms in the coat colour
-    p.skirt = rng() < 0.15;     // skirt over the legs
-    p.hat = rng() < 0.12;       // cap, or a hood (torso colour) half the time
-    p.bag = rng() < 0.3;        // shoulder tote
-    p.backpack = rng() < 0.18;  // backpack, independent of the bag
-    p.umbrella = !p.backpack && rng() < 0.05; // never with a backpack
-    _col.set(top);
-    torsoMesh.setColorAt(i, _col);
-    _col.set(p.coat ? top : pick(SHI));
-    armsMesh.setColorAt(i, _col);
-    _col.set(pick(TRS));
-    legsMesh.setColorAt(i, _col);
-    _col.set(pick(SKI));
-    headMesh.setColorAt(i, _col);
-    _col.set(pick(HAI));
-    hairMesh.setColorAt(i, _col);
-    if (p.skirt) { _col.set(pick(CLO)); skirtMesh.setColorAt(i, _col); }
-    if (p.bag) { _col.set(pick(BAGS)); bagMesh.setColorAt(i, _col); }
-    if (p.backpack) { _col.set(pick(BAGS)); backpackMesh.setColorAt(i, _col); }
-    if (p.hat) { _col.set(rng() < 0.5 ? top : pick(CLO)); hatMesh.setColorAt(i, _col); }
-    if (p.umbrella) { _col.set(pick(CLO)); umbrellaMesh.setColorAt(i, _col); }
+    // children always casual (the heavy/brisk builds read as adults)
+    if (p.scale < 0.8) p.variant = 0;
+    else {
+      const r = rng();
+      p.variant = r < 0.5 ? 0 : r < 0.75 ? 1 : 2;
+    }
+    p._px = 0; p._py = 0; p._pz = 0; p._yaw = 0; p._fade = 1;
+    p._moving = false; p._speed = 0;
   }
-  for (const m of [torsoMesh, armsMesh, legsMesh, headMesh, hairMesh,
-    skirtMesh, bagMesh, backpackMesh, hatMesh, umbrellaMesh]) {
-    if (m.instanceColor) m.instanceColor.needsUpdate = true;
-  }
-  // walk-cycle attributes: walkers move (aMove=1), people waiting at the
-  // stops stand and sway (aMove=0). Stride is matched to speed so the feet
-  // do not slide: step length 0.75 m at scale 1, one cycle = two steps ->
-  // freq = 2*PI*speed / (2*0.75*scale) = 4.19 * speed / scale. Waiters keep
-  // their old bob frequency (idle sway only).
-  pers.fill(nPeople, (i, rec) => {
-    const p = people[i];
-    rec.phase = p.phase;
-    rec.freq = p.wait ? p.bobF : 4.19 * p.speed / (p.scale || 1);
-    rec.move = p.wait ? 0 : 1;
-    rec.scale = p.scale || 1;
+  const peopleAvatars = new Array(nPeople).fill(null);
+  let peopleAvatarsReady = false;
+  Promise.all(WALKER_VARIANTS.map((v) => new Promise((resolve) => {
+    new GLTFLoader().load(v.url, (gltf) => resolve(gltf), undefined,
+      (err) => { console.warn('[traffic] failed to load ' + v.url, err); resolve(null); });
+  }))).then((loaded) => {
+    if (!loaded.some(Boolean)) return;
+    for (let i = 0; i < nPeople; i++) {
+      const gltf = loaded[people[i].variant];
+      if (!gltf || !gltf.animations || !gltf.animations.length) continue;
+      const root = new THREE.Group();
+      const model = gltf.scene.clone(true);
+      model.rotation.y = -Math.PI / 2; // GLB faces +X, traffic yaw faces +Z
+      model.traverse((o) => { if (o.isMesh) o.castShadow = true; });
+      root.add(model);
+      root.visible = false;
+      group.add(root);
+      const mixer = new THREE.AnimationMixer(model);
+      const action = mixer.clipAction(gltf.animations[0]);
+      action.setLoop(THREE.LoopRepeat);
+      action.play();
+      peopleAvatars[i] = { root, mixer, baked: WALKER_VARIANTS[people[i].variant].baked,
+        seeded: false };
+    }
+    peopleAvatarsReady = true;
   });
+
+  // Apply the pose recorded by updatePeople to every loaded avatar.
+  function renderPeople(dt) {
+    if (!peopleAvatarsReady) return;
+    for (let i = 0; i < nPeople; i++) {
+      const a = peopleAvatars[i];
+      if (!a) continue;
+      const p = people[i];
+      const s = (p.scale || 1) * p._fade;
+      a.root.visible = s > 0.001;
+      if (!a.root.visible) continue;
+      a.root.position.set(p._px, p._py, p._pz);
+      a.root.rotation.y = p._yaw;
+      a.root.scale.set(s, s, s);
+      if (!a.seeded) { // randomise the walk phase so neighbours don't march in step
+        a.seeded = true;
+        a.mixer.update(rng() * 1.0);
+      }
+      a.mixer.timeScale = p._moving
+        ? Math.min(2.2, Math.max(0.4, p._speed / a.baked)) : 0;
+      a.mixer.update(dt);
+    }
+  }
 
   let simTime = 0;
   let errandT = 0; // accumulator for the periodic door-errand pass
-  // zero-scale matrix for the people without a bag (bag mesh keeps nPeople
-  // instances so the walk attributes line up; hidden ones collapse to zero)
-  const _mZero = new THREE.Matrix4().makeScale(0, 0, 0);
   // Move a walker onto a spawn portal (a footway end outside the boundary)
   // so it walks back in; returns the portal, or null if none exist.
   // Weighted to preserve the baseline per-path counts (see personPortalW).
@@ -2851,25 +2845,11 @@ export function createTraffic(THREE, scene, data, opts = {}) {
             : en.phase === 2 ? 0 : Math.max(0, en.tf);
         }
       }
-      // the walk shader adds the vertical bob / idle sway (aMove/aPhase);
-      // hidden parts (no bag/skirt/hat/...) collapse to the zero matrix
-      _m.makeRotationY(yawD);
-      if (scale < 1) _m.scale(_bv.set(scale, scale, scale));
-      _m.setPosition(px, py, pz);
-      torsoMesh.setMatrixAt(i, _m);
-      armsMesh.setMatrixAt(i, _m);
-      legsMesh.setMatrixAt(i, _m);
-      headMesh.setMatrixAt(i, _m);
-      hairMesh.setMatrixAt(i, p.hat ? _mZero : _m);
-      skirtMesh.setMatrixAt(i, p.skirt ? _m : _mZero);
-      bagMesh.setMatrixAt(i, p.bag ? _m : _mZero);
-      backpackMesh.setMatrixAt(i, p.backpack ? _m : _mZero);
-      hatMesh.setMatrixAt(i, p.hat ? _m : _mZero);
-      umbrellaMesh.setMatrixAt(i, p.umbrella ? _m : _mZero);
-    }
-    for (const m of [torsoMesh, armsMesh, legsMesh, headMesh, hairMesh,
-      skirtMesh, bagMesh, backpackMesh, hatMesh, umbrellaMesh]) {
-      m.instanceMatrix.needsUpdate = true;
+      // Record the pose for renderPeople (GLB avatars); _fade shrinks the
+      // person at doors / aboard vehicles instead of the old zero matrix.
+      p._px = px; p._py = py; p._pz = pz; p._yaw = yawD; p._fade = scale;
+      p._moving = !p.wait && !p.riding && (p.speed > 0 || p.board || p.alight || p.enter);
+      p._speed = p.board || p.alight || p.enter ? 1.2 : (p.speed || 0);
     }
   }
 
@@ -5436,9 +5416,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       if (!visible) return;
       const step = Math.min(Math.max(dt || 0, 0), 0.1);
       simTime = typeof elapsedTime === 'number' ? elapsedTime : simTime + step;
-      models.update(simTime); // drives the people walk-cycle shader uTime
+      models.update(simTime); // shared uTime uniform for vehicle materials
       updateCars(step);
       updatePeople(step);
+      renderPeople(step);
       updateBuses(step);
     },
     // Test hook: rendered pose (x, y, z, yaw) + state of every bus and car,
