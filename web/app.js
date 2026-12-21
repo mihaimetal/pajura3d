@@ -1012,8 +1012,15 @@ function updateSunShadow() {
   if (!sunLight.castShadow) return;
   const t = viewFocus(_focusPt);
   const dist = camera.position.distanceTo(t);
-  const span = THREE.MathUtils.clamp(dist * 1.2, 700, 5600);
+  // Min 48 m (not 700): at street/walk distance a 700 m span makes each
+  // texel 0.34 m, so a 0.35 m-wide person dissolves into the shadow map.
+  // 48 m still covers ~24 m around the focus for nearby building shadows.
+  const span = THREE.MathUtils.clamp(dist * 1.2, 48, 5600);
   const texel = span / sunLight.shadow.mapSize.x;
+  // normalBias must shrink with the texel: a fixed 0.6 m bias pushes the
+  // sample off a 1.7 m figure entirely at close range. Cap it at the old
+  // value for far (coarse) spans where it suppresses acne on flat roofs.
+  sunLight.shadow.normalBias = THREE.MathUtils.clamp(texel * 0.35, 0.06, 0.6);
   _shadowF.copy(SUN_DIR);
   _shadowR.crossVectors(_shadowF, _WORLD_UP).normalize();
   _shadowU.crossVectors(_shadowR, _shadowF);

@@ -301,6 +301,9 @@ export function createWalkMode(opts) {
     if (m.instanceColor) m.instanceColor.needsUpdate = true;
     m.frustumCulled = false;
     m.castShadow = true;
+    // Same walk-cycle depth material as traffic people: the default depth
+    // material would cast a static, unscaled shadow.
+    m.customDepthMaterial = pers.depthMaterial;
     root.add(m);
     animGeoms.push(part.geometry);
   }

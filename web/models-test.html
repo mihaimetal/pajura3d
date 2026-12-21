@@ -316,21 +316,32 @@ P.fill(N, (i, rec) => {
 });
 
 const bodyMesh = new THREE.InstancedMesh(P.body.geometry, P.body.material, N);
+const armsMesh = new THREE.InstancedMesh(P.arms.geometry, P.arms.material, N);
+const legsMesh = new THREE.InstancedMesh(P.legs.geometry, P.legs.material, N);
 const headMesh = new THREE.InstancedMesh(P.head.geometry, P.head.material, N);
+const hairMesh = new THREE.InstancedMesh(P.hair.geometry, P.hair.material, N);
 const bagMesh = new THREE.InstancedMesh(P.bag.geometry, P.bag.material, Math.max(1, bagCount));
-for (const m of [bodyMesh, headMesh, bagMesh]) {
+for (const m of [bodyMesh, armsMesh, legsMesh, headMesh, hairMesh, bagMesh]) {
   m.castShadow = true;
+  // Walk-cycle depth material, so shadows swing/scale with the body
+  // instead of staying in a static full-size T-pose.
+  m.customDepthMaterial = P.depthMaterial;
   m.frustumCulled = false;   // instances move every frame
   scene.add(m);
 }
 const shirtC = new THREE.Color(), skinC = new THREE.Color(), bagC = new THREE.Color();
 for (let i = 0; i < N; i++) {
-  bodyMesh.setColorAt(i, shirtC.set(pick(models.colors.shirts)));
+  const shirt = pick(models.colors.shirts);
+  bodyMesh.setColorAt(i, shirtC.set(shirt));
+  armsMesh.setColorAt(i, shirtC.set(shirt));
+  legsMesh.setColorAt(i, shirtC.set(pick(models.colors.trousers)));
   headMesh.setColorAt(i, skinC.set(pick(models.colors.skins)));
+  hairMesh.setColorAt(i, shirtC.set(pick(models.colors.hairs)));
   if (people[i].hasBag) bagMesh.setColorAt(bagOf[i], bagC.set(pick(models.colors.bags)));
 }
-bodyMesh.instanceColor.needsUpdate = true;
-headMesh.instanceColor.needsUpdate = true;
+for (const m of [bodyMesh, armsMesh, legsMesh, headMesh, hairMesh]) {
+  if (m.instanceColor) m.instanceColor.needsUpdate = true;
+}
 if (bagMesh.instanceColor) bagMesh.instanceColor.needsUpdate = true;
 
 const dummy = new THREE.Object3D();
@@ -347,12 +358,15 @@ function updateCrowd(t) {
     dummy.rotation.set(0, p.rotY, 0);
     dummy.updateMatrix();
     bodyMesh.setMatrixAt(i, dummy.matrix);
+    armsMesh.setMatrixAt(i, dummy.matrix);
+    legsMesh.setMatrixAt(i, dummy.matrix);
     headMesh.setMatrixAt(i, dummy.matrix);
+    hairMesh.setMatrixAt(i, dummy.matrix);
     if (p.hasBag) bagMesh.setMatrixAt(bagOf[i], dummy.matrix);
   }
-  bodyMesh.instanceMatrix.needsUpdate = true;
-  headMesh.instanceMatrix.needsUpdate = true;
-  bagMesh.instanceMatrix.needsUpdate = true;
+  for (const m of [bodyMesh, armsMesh, legsMesh, headMesh, hairMesh, bagMesh]) {
+    m.instanceMatrix.needsUpdate = true;
+  }
 }
 
 // ------------------------------------------------------------------ controls / loop
