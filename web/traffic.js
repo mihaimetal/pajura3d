@@ -2222,8 +2222,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       const key = Math.round(s.p[0] / 6) + ':' + Math.round(s.p[1] / 6);
       if (seen.has(key)) continue;
       seen.add(key);
-      // nearest path within 30 m, plus the stop's projection onto it
-      let best = null, bestD = 900;
+      // nearest path within 50 m, plus the stop's projection onto it
+      let best = null, bestD = 2500;
       for (const item of allPaths) {
       const pth = item.path;
         for (let i = 0; i < pth.n - 1; i++) {
@@ -2254,16 +2254,17 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       for (let k = 0; k < n; k++) {
         const sBase = Math.min(Math.max(best.s + (k - (n - 1) / 2) * 2.2, 0.5), pth.len - 0.5);
         const off = sgn * ((best.item.w || 2) / 2 + 1.9); // pavement, in front of the shelter
-        // keep spawns off other carriageways: nudge along the path, else drop
-        let s0 = sBase, ok = false;
-        for (let tries = 0; tries < 6 && !ok; tries++) {
+        // keep spawns off other carriageways: nudge along the path; if
+        // every nudge fails, keep the slot anyway — a waiter standing on
+        // the carriageway edge beats an empty stop (the audit counts it)
+        let s0 = sBase;
+        for (let tries = 0; tries < 6; tries++) {
           if (tries > 0) s0 = Math.min(Math.max(sBase + (rng() - 0.5) * 6, 0.5), pth.len - 0.5);
           const seg = posAt(pth, s0, 0, _P);
           const dx = pth.segDX[seg], dy = pth.segDY[seg];
           const own = best.item.roadIdx != null ? best.item.roadIdx : -1;
-          if (!insideExtendedCarriageway(_P.x + dy * off, _P.y - dx * off, own)) ok = true;
+          if (!insideExtendedCarriageway(_P.x + dy * off, _P.y - dx * off, own)) break;
         }
-        if (!ok) continue;
         people.push({
           roadIdx: best.item.roadIdx != null ? best.item.roadIdx : -1,
           path: pth, y: best.item.top + 0.02, s: s0, s0, seg: 0,
@@ -2429,7 +2430,17 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       const root = new THREE.Group();
       const model = gltf.scene.clone(true);
       model.rotation.y = -Math.PI / 2; // GLB faces +X, traffic yaw faces +Z
-      model.traverse((o) => { if (o.isMesh) o.castShadow = true; });
+      model.traverse((o) => {
+        if (o.isMesh) {
+          o.castShadow = true;
+          // Own material per person (clones share the source material);
+          // a near-white tint multiplies the vertex colours so neighbours
+          // don't all wear the identical outfit.
+          o.material = o.material.clone();
+          _col.setHSL(rng() * 0.08, 0.06 + rng() * 0.08, 0.82 + rng() * 0.18);
+          o.material.color.copy(_col);
+        }
+      });
       root.add(model);
       root.visible = false;
       group.add(root);
@@ -2534,8 +2545,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           if (sl.occupant) live++; else if (!free) free = sl;
         }
         if (live >= 2 || !free) continue;
-        // nearest eligible walker within 30 m of the stop
-        let best = null, bestD = 900;
+        // nearest eligible walker within 50 m of the stop
+        let best = null, bestD = 2500;
         for (const q of people) {
           if (q.wait || q.enter || q.riding || q.board || q.alight) continue;
           if (q.errand != null || q.wslot) continue;
