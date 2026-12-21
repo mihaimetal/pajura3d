@@ -307,7 +307,7 @@ export function createWalkMode(opts) {
   addPart(pers.torso, models.colors.shirts[3] || '#4a6fa5');
   addPart(pers.arms, models.colors.shirts[3] || '#4a6fa5');
   addPart(pers.legs, models.colors.trousers[0] || '#2a2d38');
-  addPart(pers.head, models.colors.skins[1] || '#e0b090');
+  addPart(pers.head, models.colors.skins[1] || '#f2c9a8');
   addPart(pers.hair, models.colors.hairs[2] || '#3d2c20');
 
   // ---------------------------------------------------- spawn

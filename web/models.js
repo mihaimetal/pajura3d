@@ -82,8 +82,9 @@ const SHIRT_COLORS = [
   '#00838f', '#9e9d24', '#3949ab', '#00695c',
 ];
 
+// Light / white skin tones only (Bucharest pedestrians).
 const SKIN_COLORS = [
-  '#f2c9a8', '#e0ac8b', '#c68863', '#a06a48', '#8d5524', '#f7d7bb', '#6e4a2f',
+  '#f7d7bb', '#f2c9a8', '#eec39f', '#e8b48f', '#f9e2cc', '#f0c3a0', '#eecbb0',
 ];
 
 const BAG_COLORS = ['#3a2f28', '#7a1f1f', '#1f3a5c', '#4a4438', '#20242a'];
