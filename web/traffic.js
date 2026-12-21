@@ -210,6 +210,18 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   const BOARD_WALK_V = 1.3;     // m/s: step to / from a bus door
   const BOARD_FADE_T = 0.4;     // s: shrink / grow at a bus door
   const WAITER_REFILL_T = 10;   // s: cadence of the stop-waiter refill pass
+  // Collision give-way: vehicles brake into a stopping profile ahead of the
+  // nearest obstacle (leader, crossing vehicle, pedestrian, parked car)
+  // instead of overlapping it. Half-extents are the worst-case model sizes:
+  // cars up to 4.9 m long, articulated transit 18 m long, people ~0.35 m.
+  const CAR_HALF = 2.5, BUS_HALF = 9.0, PERSON_R = 0.35;
+  const CAR_BRAKE_A = 5.5, BUS_BRAKE_A = 4.5; // m/s^2, match the controllers
+  // Give-way profiles brake more gently than the controllers can, so a
+  // vehicle that enters the profile slightly fast still converges into the
+  // clearance instead of overshooting (the profile is the boundary only
+  // when profile a < actual braking a).
+  const CAR_PROF_A = 4.0, BUS_PROF_A = 3.2;
+  const FOLLOW_MARGIN = 1.2; // m of clearance kept behind a leader
   const wireH = opts.wireHeight != null ? opts.wireHeight : BUS_WIRE_Y;
   const poleSpacing = opts.poleSpacing != null ? opts.poleSpacing : 30;
   const fakeTransit = opts.fakeTransit !== false;
@@ -763,11 +775,33 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     const speed = 6.5 + hash01(d.id) * 4; // m/s, shared per road -> spacing stays
     const lane = Math.min(d.w * LANE_K, 3.4);
     for (let k = 0; k < n; k++) {
+      const dir = rng() < 0.5 ? 1 : -1;
+      // spawn clear of neighbours on this road: same direction needs a car
+      // length + margin, opposite direction a bumper gap, and a parked car
+      // in the same lane needs room to brake into the follow gap from spawn
+      // speed (stopping distance + minGap), not just a bumper gap
+      const clear = (sTry) => {
+        for (const o of roadCars[di]) {
+          if (Math.abs(o.s - sTry) < (o.dir === dir ? 7 : 5.5)) return false;
+        }
+        for (const o of cars) {
+          if (!o.parked || o.di !== di) continue;
+          if (Math.abs(o.lane * o.dir - lane * dir) >= 1.2) continue;
+          if (Math.abs(o.s - sTry) < 13) return false;
+        }
+        return true;
+      };
       let s = (k + 0.5) * spacing + (rng() - 0.5) * spacing * 0.4;
       s = Math.min(Math.max(s, 4), d.path.len - 4);
+      if (!clear(s)) {
+        for (let attempt = 0; attempt < 8 && !clear(s); attempt++) {
+          s = Math.min(Math.max(s + (attempt % 2 ? 1 : -1) * (2 + attempt * 2.5), 4),
+            d.path.len - 4);
+        }
+      }
       const c = {
         parked: false, di, s,
-        dir: rng() < 0.5 ? 1 : -1,
+        dir,
         lane, speed,
         // spawn at the curvature-limit speed for the spawn point, so a car
         // never starts faster than the accel-limited controller can hold
@@ -984,6 +1018,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     // (rare: a path flip) snaps only while the car is outside the camera
     // frustum, else it keeps slewing.
     c.pathYaw = yaw; // recorded for debugHeadings() diagnostics
+    // scene heading unit, for heading-aware give-way checks by other vehicles
+    c._hx = Math.sin(yaw); c._hy = -Math.cos(yaw);
     if (c.drawYaw === undefined) {
       c.drawYaw = yaw;
       c.yawGapT = 0;
@@ -1009,6 +1045,9 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       else if (c.drawYaw < -Math.PI) c.drawYaw += 2 * Math.PI;
     }
     const dyaw = c.drawYaw;
+    // last rendered scene position, for give-way checks by other vehicles
+    // (previous frame's pose is close enough at 30 Hz step sizes)
+    c._x = wx; c._y = -wz;
     _m.makeRotationY(dyaw);
     _m.setPosition(wx, wy, wz);
     const cm = carModels[c.style];
@@ -1249,7 +1288,21 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     return best;
   }
 
-  function startCarTurn(c, flag) {
+  // Does a turn path (or its endpoints' chord) clip a building footprint?
+  // Samples the centre line plus +/-1.0 m lateral offsets (car half width).
+  function turnPathHitsBuilding(tp) {
+    const nSamp = Math.max(3, Math.ceil(tp.len / 1.2));
+    for (let k = 0; k <= nSamp; k++) {
+      const seg = posAt(tp, (k / nSamp) * tp.len, 0, _P);
+      const dx = tp.segDX[seg], dy = tp.segDY[seg];
+      for (const off of [0, 1.0, -1.0]) {
+        if (insideAnyBuilding(_P.x + dy * off, _P.y - dx * off)) return true;
+      }
+    }
+    return false;
+  }
+
+  function startCarTurn(c, flag, forceHairpin) {
     const d = driv[c.di];
     const pn = d.path.n;
     const ex = flag === 1 ? d.path.px[pn - 1] : d.path.px[0];
@@ -1268,19 +1321,29 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     c.s = flag === 1 ? d.path.len : 0;
 
     // candidate continuations: connected roads, scored by heading change
-    const links = d.links[flag];
+    const links = forceHairpin ? [] : d.links[flag];
     const cands = [];
     for (const L of links) {
       const d2 = driv[L.di];
       const dir2 = L.flag === 0 ? 1 : -1;
       const sEntry = L.flag === 0 ? 0.6 : d2.path.len - 0.6;
-      // rough spacing: don't enter right behind another car going our way
+      // Give way on entry: don't enter behind a car going our way, and
+      // don't enter into oncoming traffic or a bus near the entry point.
       let blocked = false;
       const list = roadCars[L.di];
       for (let j = 0; j < list.length; j++) {
         const o = list[j];
-        if (o !== c && !o.turn && o.dir === dir2 && Math.abs(o.s - sEntry) < 9) {
+        if (o !== c && !o.turn && Math.abs(o.s - sEntry) < 12) {
           blocked = true; break;
+        }
+      }
+      if (!blocked) {
+        posAt(d2.path, sEntry, 0, _P);
+        const ex2 = _P.x, ey2 = _P.y;
+        for (const b of buses) {
+          if (b.lastPose && Math.hypot(b.lastPose.x - ex2, b.lastPose.y - ey2) < 11) {
+            blocked = true; break;
+          }
         }
       }
       if (blocked) continue;
@@ -1304,9 +1367,11 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     const y0 = d.y + 0.02;
     let y1;
     if (pick) {
-      // exit point: resume position on the link + lane offset right of v
+      // exit point: resume position on the link + lane offset right of v,
+      // using the NEW road's lane offset (c.lane is refreshed on completion)
+      const lane2 = Math.min(pick.d2.w * LANE_K, 3.4);
       posAt(pick.d2.path, pick.sEntry, 0, _P);
-      p1x = _P.x + pick.v2y * lane; p1y = _P.y - pick.v2x * lane;
+      p1x = _P.x + pick.v2y * lane2; p1y = _P.y - pick.v2x * lane2;
       toDi = pick.L.di; toDir = pick.dir2; toS = pick.sEntry;
       vx = pick.v2x; vy = pick.v2y;
       y1 = pick.d2.y + 0.02;
@@ -1443,6 +1508,13 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     // complete in a single step, which would snap the elevation y0->y1 and
     // push the position step past v*dt + 0.05.
     vTurn = Math.min(vTurn, tp.len / 0.3);
+    // A turn that clips a building footprint gives way to the hairpin on
+    // the current road instead; the hairpin itself is taken as-is (it stays
+    // next to the endpoint, the least-bad option if both clip).
+    if (pick && turnPathHitsBuilding(tp)) {
+      startCarTurn(c, flag, true);
+      return;
+    }
     c.turn = {
       path: tp, seg: 0, s: 0,
       v: vTurn,
@@ -1452,13 +1524,28 @@ export function createTraffic(THREE, scene, data, opts = {}) {
 
   function updateCarTurn(c, dt) {
     const t = c.turn;
-    t.s += t.v * dt;
+    // give way for people in the turn corridor: crawl instead of sweeping
+    // through a walker caught in the junction
+    let vStep = t.v;
+    for (const ahead of [1.5, 3.0]) {
+      if (t.s + ahead >= t.path.len) continue;
+      posAt(t.path, t.s + ahead, t.seg, _P);
+      const tx = _P.x, ty = _P.y; // personScenePos reuses _P
+      for (const p of people) {
+        if (p.riding || p.board || p.alight) continue;
+        personScenePos(p, _PP);
+        if (Math.hypot(_PP.x - tx, _PP.y - ty) < 1.8) { vStep = Math.min(vStep, 0.6); break; }
+      }
+      if (vStep <= 0.6) break;
+    }
+    t.s += vStep * dt;
     if (t.s >= t.path.len) {
       // done: join the new road (or the same road, opposite direction)
       const old = roadCars[c.di];
       const oi = old.indexOf(c);
       if (oi >= 0) old.splice(oi, 1);
       c.di = t.toDi; c.dir = t.toDir; c.s = t.toS;
+      c.lane = Math.min(driv[t.toDi].w * LANE_K, 3.4); // new road's lane
       c.seg = 0; c.turn = null;
       c.v = t.v; // resume from the turn speed, accel-limit takes over
       roadCars[c.di].push(c);
@@ -1496,6 +1583,206 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     return portal;
   }
 
+  // ------------------------------------------------ collision give-way -----
+  // Positions are last frame's rendered poses (30 Hz steps move a car at
+  // most ~0.35 m, a bus ~0.32 m, a person ~0.06 m), so braking decisions
+  // use them as-is. All limits are stopping profiles: vT is capped to
+  // sqrt(2*a*clearance) (+ leader speed for following), so a vehicle that
+  // is already braking for an obstacle never overshoots into it.
+
+  // Scene position of a person (handles the straight-line board/alight/
+  // enter walks; the fades happen at doors where vehicles are stopped).
+  function personScenePos(p, out) {
+    if (p.board) {
+      const bd = p.board;
+      if (bd.phase === 0) {
+        const step = Math.min(bd.D, bd.ta * BOARD_WALK_V);
+        out.x = bd.wx0 + bd.ux * step; out.y = -(bd.wz0 + bd.uz * step);
+      } else {
+        out.x = bd.x; out.y = bd.y;
+      }
+      return out;
+    }
+    if (p.alight) {
+      const al = p.alight;
+      if (al.phase === 1) {
+        const step = Math.min(al.D, al.ta * BOARD_WALK_V);
+        out.x = al.x + al.ux * step; out.y = -( -al.y + al.uz * step);
+      } else {
+        out.x = al.x; out.y = al.y;
+      }
+      return out;
+    }
+    if (p.enter) {
+      const en = p.enter;
+      if (en.phase === 0 || en.phase === 4) {
+        const step = Math.min(en.D, en.ta * ENTER_WALK_V);
+        const px = en.phase === 0 ? en.wx0 + en.ux * step : en.x - en.ux * step;
+        const pz = en.phase === 0 ? en.wz0 + en.uz * step : -en.y - en.uz * step;
+        out.x = px; out.y = -pz;
+      } else {
+        // phases 1-3: fading / dwelling AT the door, not on the footway
+        out.x = en.x; out.y = en.y;
+      }
+      return out;
+    }
+    const seg = posAt(p.path, p.s, p.seg, _P);
+    out.x = _P.x + p.path.segDY[seg] * p.off;
+    out.y = _P.y - p.path.segDX[seg] * p.off;
+    return out;
+  }
+
+  // Follow cap: stopping profile (never overshoot minGap) plus, inside a
+  // 5 m recovery band below minGap + 3, a lag fraction of the leader's
+  // speed that grows with the gap — so a follower that is too close lags
+  // behind and the gap recovers instead of freezing, while a follower
+  // approaching a stopped leader still brakes into minGap.
+  function followCap(vObs, along, minGap, vT, a) {
+    const brake = vObs + Math.sqrt(2 * a * Math.max(0, along - minGap));
+    if (along >= minGap + 3) return Math.min(vT, brake);
+    const f = Math.max(0, Math.min(1, (along - (minGap - 2)) / 5));
+    return Math.min(vT, brake, vObs * f + Math.sqrt(2 * a * Math.max(0, along - minGap)) * (1 - f));
+  }
+
+  // Cap vT so the car keeps FOLLOW_MARGIN behind the nearest vehicle ahead
+  // on the same road and direction, and stops for parked cars sitting in
+  // its lane (a parked car's lateral offset is lane*dir, like a moving one).
+  function carFollowLimit(c, vT) {
+    const minGap = 2 * CAR_HALF + FOLLOW_MARGIN;
+    for (const o of roadCars[c.di]) {
+      if (o === c || o.parked) continue;
+      if (o.dir !== c.dir) continue;
+      const gap = (o.s - c.s) * c.dir;
+      if (gap > 0.5 && gap < 45) vT = followCap(o.turn ? o.turn.v : o.v, gap, minGap, vT, CAR_PROF_A);
+    }
+    for (const o of cars) {
+      if (!o.parked || o.di !== c.di) continue;
+      if (Math.abs(o.lane * o.dir - c.lane * c.dir) >= 1.2) continue;
+      const gap = (o.s - c.s) * c.dir;
+      if (gap > 0.5 && gap < 40) {
+        vT = Math.min(vT,
+          Math.sqrt(2 * CAR_PROF_A * Math.max(0, gap - minGap)));
+      }
+    }
+    return vT;
+  }
+
+  // Cap vT for obstacles ahead in the car's travel frame (hx, hy): other
+  // cars on crossing roads, buses, and pedestrians. Only obstacles whose
+  // lateral offset from the car's line is within the vehicle's width
+  // count, so traffic in the opposite lane does not brake the car.
+  function carObstacleLimit(c, hx, hy, vT, ci) {
+    for (let i = 0; i < nCars; i++) {
+      const o = cars[i];
+      if (o === c || o.parked || o._x == null) continue;
+      if (o.di === c.di && o.dir === c.dir) continue; // follow limit handles it
+      // priority by index breaks the mutual-brake deadlock: only the
+      // higher-index car yields to a crossing / opposite car
+      if (i < ci) continue;
+      const rx = o._x - c._x, ry = o._y - c._y;
+      const along = rx * hx + ry * hy;
+      if (along < -3.5 || along > 35) continue;
+      // lateral window grows as the headings diverge: parallel traffic
+      // only matters within a car's width, crossing traffic extends by
+      // its length laterally
+      const dot = o._hx != null ? o._hx * hx + o._hy * hy : 0;
+      if (Math.abs(rx * hy - ry * hx) < 1.9 + (1 - Math.abs(dot)) * 3.6) {
+        // relative-speed profile: an approaching obstacle eats into the
+        // clearance at its own speed along the car's heading
+        const vObs = (o.turn ? o.turn.v : o.v) * dot;
+        vT = Math.min(vT, Math.max(0, vObs + Math.sqrt(2 * CAR_PROF_A *
+          Math.max(0, along - 2 * CAR_HALF - FOLLOW_MARGIN))));
+      }
+    }
+    for (const b of buses) {
+      if (!b.lastPose || (!b.lastPose.x && !b.lastPose.y)) continue;
+      const rx = b.lastPose.x - c._x, ry = b.lastPose.y - c._y;
+      const along = rx * hx + ry * hy;
+      if (along < -3 || along > 35) continue;
+      const bhx = Math.sin(b.lastPose.yaw), bhy = -Math.cos(b.lastPose.yaw);
+      const par = Math.abs(bhx * hx + bhy * hy) > 0.6;
+      if (Math.abs(rx * hy - ry * hx) < (par ? 2.2 : BUS_HALF + 0.9)) {
+        const vObs = (b.swing ? BUS_TURN_V : b.v) * (bhx * hx + bhy * hy);
+        vT = Math.min(vT, Math.max(0, vObs + Math.sqrt(2 * CAR_PROF_A *
+          Math.max(0, along - BUS_HALF - CAR_HALF - FOLLOW_MARGIN))));
+      }
+    }
+    for (const p of people) {
+      // alighters are still flagged riding but are visible walking door->home;
+      // only purely hidden riders (scale 0 aboard) are skipped
+      if (p.riding && !p.alight) continue;
+      personScenePos(p, _PP);
+      const rx = _PP.x - c._x, ry = _PP.y - c._y;
+      const along = rx * hx + ry * hy;
+      if (along < -3 || along > 35) continue;
+      // wide lateral band: braking must start before the person is inside
+      // the stopping distance, not when they reach the body
+      if (Math.abs(rx * hy - ry * hx) < 2.6) {
+        vT = Math.min(vT, Math.sqrt(2 * CAR_PROF_A *
+          Math.max(0, along - CAR_HALF - PERSON_R - FOLLOW_MARGIN)));
+      }
+    }
+    return vT;
+  }
+  const _PP = { x: 0, y: 0 };
+
+  // Is a scene point inside a vehicle footprint (half-length + person
+  // radius + margin), or inside the approach zone of a moving vehicle
+  // (stopping distance + half-length + margin, so the walker waits before
+  // the vehicle reaches them, not after)? A stopped vehicle only blocks
+  // its footprint, so a walker resumes once the vehicle has halted.
+  // Used by walkers and door errands to give way.
+  function personBlockedByVehicle(x, y) {
+    for (let ci = 0; ci < nCars; ci++) {
+      const cv = cars[ci];
+      if (cv.parked || cv._x == null || cv._hx == null) continue;
+      const dx = x - cv._x, dy = y - cv._y;
+      const along = dx * cv._hx + dy * cv._hy;
+      const lat = dx * cv._hy - dy * cv._hx;
+      if (Math.abs(along) < CAR_HALF + PERSON_R + 0.7 &&
+          Math.abs(lat) < 1.25 + PERSON_R + 0.5) return true;
+      const v = cv.turn ? cv.turn.v : cv.v;
+      if (v > 0.5 && along > -CAR_HALF - 1.5 &&
+          along < v * v / 8 + CAR_HALF + 2.0 && Math.abs(lat) < 1.9) return true;
+    }
+    for (const bv of buses) {
+      if (!bv.lastPose || (!bv.lastPose.x && !bv.lastPose.y)) continue;
+      const bhx = Math.sin(bv.lastPose.yaw), bhy = -Math.cos(bv.lastPose.yaw);
+      const dx = x - bv.lastPose.x, dy = y - bv.lastPose.y;
+      const along = dx * bhx + dy * bhy;
+      const lat = dx * bhy - dy * bhx;
+      if (Math.abs(along) < BUS_HALF + PERSON_R + 0.7 &&
+          Math.abs(lat) < 1.25 + PERSON_R + 0.5) return true;
+      const v = bv.swing ? BUS_TURN_V : bv.v;
+      if (v > 0.5 && along > -BUS_HALF - 1.5 &&
+          along < v * v / 8 + BUS_HALF + 2.0 && Math.abs(lat) < 2.1) return true;
+    }
+    return false;
+  }
+
+  // Junction give-way: wait at the endpoint until no other vehicle is near
+  // the entry point, so a turning car never sweeps through crossing traffic.
+  function junctionClear(c, flag) {
+    const d = driv[c.di];
+    const pn = d.path.n;
+    const ex = flag === 1 ? d.path.px[pn - 1] : d.path.px[0];
+    const ey = flag === 1 ? d.path.py[pn - 1] : d.path.py[0];
+    let tdx, tdy;
+    if (flag === 1) { tdx = d.path.segDX[pn - 2]; tdy = d.path.segDY[pn - 2]; }
+    else { tdx = d.path.segDX[0]; tdy = d.path.segDY[0]; }
+    const ux = tdx * c.dir, uy = tdy * c.dir;
+    const px = ex + uy * c.lane, py = ey - ux * c.lane;
+    for (let i = 0; i < nCars; i++) {
+      const o = cars[i];
+      if (o === c || o.parked || o._x == null) continue;
+      if (Math.hypot(o._x - px, o._y - py) < 7.5) return false;
+    }
+    for (const b of buses) {
+      if (b.lastPose && Math.hypot(b.lastPose.x - px, b.lastPose.y - py) < 10) return false;
+    }
+    return true;
+  }
+
   function updateCars(dt) {
     for (let i = 0; i < nCars; i++) {
       const c = cars[i];
@@ -1510,7 +1797,14 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           ? 0.45 + 0.55 * Math.max(distEnd, 0) / TURN_SLOW_R : 1;
         // curvature limit: brake into the fillet arcs, accelerate out
         const li = segAt(d.path, c.s, c.seg);
-        const vT = c.speed * Math.min(slow, d.lim[li] || 1);
+        let vT = c.speed * Math.min(slow, d.lim[li] || 1);
+        // give way: follow the leader, brake for crossing traffic,
+        // buses and pedestrians ahead in the car's lane
+        if (c._x != null) {
+          const hx = d.path.segDX[li] * c.dir, hy = d.path.segDY[li] * c.dir;
+          vT = carFollowLimit(c, vT);
+          vT = carObstacleLimit(c, hx, hy, vT, i);
+        }
         const dv = vT - c.v;
         const acc = dv < 0 ? 5.5 : 1.8; // m/s^2 brake / accel
         c.v += Math.max(-acc * dt, Math.min(acc * dt, dv));
@@ -1528,8 +1822,13 @@ export function createTraffic(THREE, scene, data, opts = {}) {
             logSpawnEvent('car-despawn', ex, ey);
             applyCarPortal(c, portal);
             logSpawnEvent('car-spawn', portal.x, portal.y);
-          } else {
+          } else if (junctionClear(c, flag)) {
             startCarTurn(c, flag);
+          } else {
+            // give way at the junction: hold at the endpoint until the
+            // entry point is clear, then turn (retry next frame)
+            c.s = flag === 1 ? d.path.len : 0;
+            c.v = 0;
           }
         }
       }
@@ -2250,8 +2549,13 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         // same door and the inside density stays put.
         const en = p.enter;
         if (en.phase === 0) {
-          en.ta += dt;
-          if (en.ta * ENTER_WALK_V >= en.D) { en.phase = 1; en.tf = 0; }
+          // give way: wait outside a vehicle footprint instead of stepping
+          // into a stopped car or bus on the way to the door
+          personScenePos(p, _PP);
+          if (!personBlockedByVehicle(_PP.x, _PP.y)) {
+            en.ta += dt;
+            if (en.ta * ENTER_WALK_V >= en.D) { en.phase = 1; en.tf = 0; }
+          }
         } else if (en.phase === 1) {
           en.tf += dt / ENTER_FADE_T;
           if (en.tf >= 1) {
@@ -2269,17 +2573,46 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           en.tf += dt / ENTER_FADE_T;
           if (en.tf >= 1) { en.phase = 4; en.ta = 0; }
         } else {
-          en.ta += dt;
-          if (en.ta * ENTER_WALK_V >= en.D) {
-            // back on the footway where the step-off started: p.s is
-            // unchanged, so the walk simply resumes (seamless)
-            p.enter = null;
-            p.errand = null;
-            p.errPath = null;
+          personScenePos(p, _PP);
+          if (!personBlockedByVehicle(_PP.x, _PP.y)) {
+            en.ta += dt;
+            if (en.ta * ENTER_WALK_V >= en.D) {
+              // back on the footway where the step-off started: p.s is
+              // unchanged, so the walk simply resumes (seamless)
+              p.enter = null;
+              p.errand = null;
+              p.errPath = null;
+            }
           }
         }
       } else {
-        p.s += p.dir * p.speed * dt;
+        // Give way: keep separation from neighbours on the same footway
+        // (follow the walker ahead, ease off head-on), pause when a vehicle
+        // is alongside, and never step into a building footprint.
+        let eff = p.speed;
+        for (const o of people) {
+          if (o === p || o.riding || o.board || o.alight || o.enter) continue;
+          if (o.path !== p.path) continue;
+          const gap = (o.s - p.s) * p.dir;
+          if (o.dir === p.dir) {
+            if (gap > 0.3 && gap < 2.2 && Math.abs(o.off - p.off) < 1.0) {
+              eff = Math.min(eff, gap < 1.0 ? 0 : 0.6);
+            }
+          } else if (Math.abs(gap) < 1.5 && Math.abs(o.off - p.off) < 0.8) {
+            eff = Math.min(eff, 0.4);
+          }
+        }
+        if (eff > 0 && dt > 0) {
+          // Pause at the *next* position inside a vehicle footprint or its
+          // approach zone, so a walker never steps into a stopped car's or
+          // bus's body — and can walk out if a vehicle overshot into it.
+          const sNew = p.s + p.dir * eff * dt;
+          const segN = posAt(p.path, sNew, p.seg, _P);
+          const cx = _P.x + p.path.segDY[segN] * p.off;
+          const cy = _P.y - p.path.segDX[segN] * p.off;
+          if (insideAnyBuilding(cx, cy) || personBlockedByVehicle(cx, cy)) eff = 0;
+        }
+        p.s += p.dir * eff * dt;
         if (p.s >= p.path.len - 0.3 || p.s <= 0.3) {
           // At a path end that has a spawn portal (an outside end) the
           // walker despawns and reappears at a portal (outside, walking in);
@@ -2289,17 +2622,35 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           const ex = flag === 1 ? p.path.px[pn - 1] : p.path.px[0];
           const ey = flag === 1 ? p.path.py[pn - 1] : p.path.py[0];
           const fs = personPortalFlags.get(p.path);
-          const portal = (fs && fs.has(flag)) ? pickPersonPortal() : null;
+          let portal = (fs && fs.has(flag)) ? pickPersonPortal() : null;
           if (portal) {
-            logSpawnEvent('person-despawn', ex, ey);
+            // Spawn deconfliction: never respawn a walker into a vehicle's
+            // approach zone — a car braking from 10 m/s needs ~14 m, so a
+            // spawn 11 m ahead is inside its stopping distance. Test the
+            // actual spawn position (portal endpoint + random lateral
+            // offset), not the portal centreline: an edge-path walker can
+            // spawn ~9 m off the centreline, straight into a car's lane.
+            // Turn around at this end instead and retry on the next walk.
+            const save = { roadIdx: p.roadIdx, path: p.path, y: p.y,
+              dir: p.dir, s: p.s, seg: p.seg, off: p.off, enter: p.enter };
             applyPersonPortal(p, portal);
-            logSpawnEvent('person-spawn', portal.x, portal.y);
-            // the old door errand belonged to the old path; try a fresh
-            // one on the new walk (the periodic pass picks the rest)
-            p.errand = null;
-            takeErrand(p);
-          } else if (flag === 1) { p.s = p.path.len - 0.3; p.dir = -1; }
-          else { p.s = 0.3; p.dir = 1; }
+            personScenePos(p, _PP);
+            if (personBlockedByVehicle(_PP.x, _PP.y)) {
+              Object.assign(p, save);
+              portal = null;
+            } else {
+              logSpawnEvent('person-despawn', ex, ey);
+              logSpawnEvent('person-spawn', _PP.x, _PP.y);
+              // the old door errand belonged to the old path; try a fresh
+              // one on the new walk (the periodic pass picks the rest)
+              p.errand = null;
+              takeErrand(p);
+            }
+          }
+          if (!portal) {
+            if (flag === 1) { p.s = p.path.len - 0.3; p.dir = -1; }
+            else { p.s = 0.3; p.dir = 1; }
+          }
         } else if (p.errand != null) {
           // Heading for a building door — walk to the door's frontage
           // (its projection on the current path), then step off the footway
@@ -2792,6 +3143,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     }
   }
   const buses = [];
+  const spawnedBusPts = []; // centre points of already spawned buses
   for (const r of routes) {
     // ~one vehicle per 300 m of route in EACH direction, each on its own side
     // of the road (right-hand traffic). A directional entry (same mode+ref
@@ -2800,7 +3152,23 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     for (const dir of r.directional ? [1] : [1, -1]) {
       for (let k = 0; k < perDir; k++) {
         const spd = r.speed * (0.9 + rng() * 0.2);
-        const s0 = (k + 0.5) / perDir * r.path.len;
+        let s0 = (k + 0.5) / perDir * r.path.len;
+        // routes sharing a corridor spawn independently: shift along the
+        // route until the centre point is clear of other spawned buses
+        for (let attempt = 0; attempt < 8; attempt++) {
+          posAt(r.path, s0, 0, _P);
+          let ok = true;
+          for (const o of spawnedBusPts) {
+            if (Math.hypot(o.x - _P.x, o.y - _P.y) < (o.dir === dir ? 22 : 12)) {
+              ok = false; break;
+            }
+          }
+          if (ok) break;
+          s0 = Math.min(Math.max(s0 + (attempt % 2 ? 1 : -1) * (20 + attempt * 10), 10),
+            r.path.len - 10);
+        }
+        posAt(r.path, s0, 0, _P);
+        spawnedBusPts.push({ x: _P.x, y: _P.y, dir });
         buses.push({
           route: r,
           s: s0,
@@ -3229,11 +3597,17 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     let R = Math.min(Math.max(lat0 + 3.2, 4.5), 8.5);
     for (let shrink = 0; shrink < 3; shrink++) {
       let blocked = false;
-      for (let si = 1; si <= 10; si++) {
+      for (let si = 1; si <= 10 && !blocked; si++) {
         const phi = si / 10 * Math.PI;
         const ax = p0x + R * swx * (1 - Math.cos(phi)) + R * ux * Math.sin(phi);
         const ay = p0y + R * swy * (1 - Math.cos(phi)) + R * uy * Math.sin(phi);
-        if (arcBlocked(ax, ay)) { blocked = true; break; }
+        // test the bus's full width: centre plus +/-1.3 m along both the
+        // swing and heading axes (the heading rotates along the arc)
+        if (arcBlocked(ax, ay) ||
+            arcBlocked(ax + 1.3 * swx, ay + 1.3 * swy) ||
+            arcBlocked(ax - 1.3 * swx, ay - 1.3 * swy) ||
+            arcBlocked(ax + 1.3 * ux, ay + 1.3 * uy) ||
+            arcBlocked(ax - 1.3 * ux, ay - 1.3 * uy)) blocked = true;
       }
       if (!blocked) break;
       R = Math.max(3.5, R * 0.7);
@@ -3388,6 +3762,74 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     }
   }
 
+  // Bus give-way: follow the leader on the same route/direction, brake
+  // for cars and pedestrians ahead in the bus's lane, and for other buses.
+  function busFollowLimit(b, vT) {
+    const minGap = 2 * BUS_HALF + FOLLOW_MARGIN;
+    for (const o of buses) {
+      if (o === b || o.route !== b.route || o.dir !== b.dir) continue;
+      const gap = (o.s - b.s) * b.dir;
+      if (gap > 0.5 && gap < 55) {
+        vT = followCap(o.dwell > 0 || o.swing ? 0 : o.v, gap, minGap, vT, BUS_PROF_A);
+      }
+    }
+    return vT;
+  }
+
+  function busObstacleLimit(b, hx, hy, vT, bi) {
+    for (let i = 0; i < nCars; i++) {
+      const o = cars[i];
+      if (o._x == null || o.parked) continue;
+      const rx = o._x - b.lastPose.x, ry = o._y - b.lastPose.y;
+      const along = rx * hx + ry * hy;
+      if (along < -3 || along > 32) continue;
+      if (o._hx == null) continue;
+      const dot = o._hx * hx + o._hy * hy;
+      // buses have priority over crossing and opposite-direction cars:
+      // the car yields (carObstacleLimit), the bus keeps going
+      if (Math.abs(dot) <= 0.6 || dot < -0.6) continue;
+      if (Math.abs(rx * hy - ry * hx) < 2.2) {
+        vT = followCap(o.turn ? o.turn.v : o.v, along,
+          BUS_HALF + CAR_HALF + FOLLOW_MARGIN, vT, BUS_PROF_A);
+      }
+    }
+    for (let j = 0; j < buses.length; j++) {
+      const o = buses[j];
+      if (o === b || !o.lastPose || (!o.lastPose.x && !o.lastPose.y)) continue;
+      const rx = o.lastPose.x - b.lastPose.x, ry = o.lastPose.y - b.lastPose.y;
+      const along = rx * hx + ry * hy;
+      if (along < -3 || along > 32) continue;
+      const ohx = Math.sin(o.lastPose.yaw), ohy = -Math.cos(o.lastPose.yaw);
+      const dot = ohx * hx + ohy * hy;
+      if (dot < -0.6) continue; // opposite direction: lanes are separate
+      if (Math.abs(dot) <= 0.6 && j < bi) continue; // crossing: index priority
+      if (Math.abs(rx * hy - ry * hx) < 2.6 + (1 - Math.abs(dot)) * 2.6) {
+        if (Math.abs(dot) > 0.6) {
+          vT = followCap(o.dwell > 0 || o.swing ? 0 : o.v, along,
+            2 * BUS_HALF + FOLLOW_MARGIN, vT, BUS_PROF_A);
+        } else {
+          const vObs = (o.swing ? BUS_TURN_V : o.v) * dot;
+          vT = Math.min(vT, Math.max(0, vObs + Math.sqrt(2 * BUS_PROF_A *
+            Math.max(0, along - 2 * BUS_HALF - FOLLOW_MARGIN))));
+        }
+      }
+    }
+    for (const p of people) {
+      if (p.riding && !p.alight) continue; // alighters walk door->home visibly
+      personScenePos(p, _PP);
+      const rx = _PP.x - b.lastPose.x, ry = _PP.y - b.lastPose.y;
+      const along = rx * hx + ry * hy;
+      if (along < -3 || along > 35) continue;
+      // wide lateral band: braking must start before the person is inside
+      // the stopping distance, not when they reach the body
+      if (Math.abs(rx * hy - ry * hx) < 2.4) {
+        vT = Math.min(vT, Math.sqrt(2 * BUS_PROF_A *
+          Math.max(0, along - BUS_HALF - PERSON_R - FOLLOW_MARGIN)));
+      }
+    }
+    return vT;
+  }
+
   function updateBuses(dt) {
     for (let i = 0; i < nBuses; i++) {
       const b = buses[i];
@@ -3423,7 +3865,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         lr.seg = li;
         const distEnd = d.path.len - (d.loopS + lr.s);
         const slow = distEnd < 12 ? 0.4 + 0.6 * Math.max(distEnd, 0) / 12 : 1;
-        const vT = b.speed * Math.min(slow, d.lim[li] || 1);
+        let vT = b.speed * Math.min(slow, d.lim[li] || 1);
+        if (b.lastPose && (b.lastPose.x || b.lastPose.y)) {
+          vT = busObstacleLimit(b, d.path.segDX[li], d.path.segDY[li], vT, i);
+        }
         const dv = vT - b.v;
         const acc = dv < 0 ? 4.5 : 1.4;
         b.v += Math.max(-acc * dt, Math.min(acc * dt, dv));
@@ -3446,6 +3891,14 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       } else if (b.settle) {
         // settle: blend from the arc end onto the polyline lane
         const st = b.settle;
+        const liS = segAt(r.path, b.s, b.seg);
+        let vS = b.v;
+        if (b.lastPose && (b.lastPose.x || b.lastPose.y)) {
+          vS = Math.min(b.v, busFollowLimit(b, b.v));
+          vS = busObstacleLimit(b, r.path.segDX[liS] * b.dir,
+            r.path.segDY[liS] * b.dir, vS, i);
+        }
+        b.v = vS;
         st.traveled += b.v * dt;
         b.s += b.dir * b.v * dt;
         if (st.traveled >= BUS_SETTLE_D) {
@@ -3486,6 +3939,13 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         if (holdJ >= 0 && holdD <= STOP_BRAKE_D) {
           vT = Math.min(vT, holdD > 0
             ? Math.sqrt(2 * STOP_BRAKE_A * holdD) : 0);
+        }
+        // give way: follow the leader, brake for cars / pedestrians /
+        // other buses ahead in the lane (never into a stop hold)
+        if (b.lastPose && (b.lastPose.x || b.lastPose.y)) {
+          vT = busFollowLimit(b, vT);
+          vT = busObstacleLimit(b, r.path.segDX[li] * b.dir,
+            r.path.segDY[li] * b.dir, vT, i);
         }
         const dv = vT - b.v;
         const acc = dv < 0 ? 4.5 : 1.4; // m/s^2 brake / accel
@@ -4839,6 +5299,27 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         const c = cars[i];
         grab(carModels[c.style].paintMesh, c.slot, 'car', i, {
           dir: c.dir, s: c.s, turn: !!c.turn, di: c.di,
+          parked: !!c.parked, w: driv[c.di] ? driv[c.di].w : 0,
+          v: c.turn ? c.turn.v : c.v,
+        });
+      }
+      return out;
+    },
+    // Test hook: state + rendered scene position of every person (used by
+    // the collision probes; no gameplay meaning).
+    debugPeople() {
+      const out = [];
+      for (let i = 0; i < nPeople; i++) {
+        const p = people[i];
+        personScenePos(p, _PP);
+        out.push({
+          i, x: _PP.x, z: -_PP.y,
+          s: +p.s.toFixed(2), off: +p.off.toFixed(2),
+          wait: !!p.wait, riding: !!p.riding,
+          board: p.board ? p.board.phase : null,
+          alight: p.alight ? p.alight.phase : null,
+          enter: p.enter ? p.enter.phase : null,
+          speed: +p.speed.toFixed(2),
         });
       }
       return out;
