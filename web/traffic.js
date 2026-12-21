@@ -31,6 +31,7 @@ import { LineSegments2 } from 'three/addons/lines/LineSegments2.js';
 import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
 import { createVegetation } from './vegetation.js';
 import { createModels } from './models.js';
 
@@ -2428,7 +2429,12 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       const gltf = loaded[people[i].variant];
       if (!gltf || !gltf.animations || !gltf.animations.length) continue;
       const root = new THREE.Group();
-      const model = gltf.scene.clone(true);
+      // SkeletonUtils.clone, NOT gltf.scene.clone(true): SkinnedMesh.clone()
+      // builds a detached skeleton (new Bone objects not in the cloned
+      // hierarchy), so the skin never deforms and the people render
+      // invisible. SkeletonUtils rebinds the clone's skeleton to the
+      // cloned bone nodes in the hierarchy.
+      const model = cloneSkinned(gltf.scene);
       model.rotation.y = -Math.PI / 2; // GLB faces +X, traffic yaw faces +Z
       model.traverse((o) => {
         if (o.isMesh) {
