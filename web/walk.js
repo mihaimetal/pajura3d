@@ -394,7 +394,10 @@ export function createWalkMode(opts) {
     // pointer is the browser taking the gesture back, not a click)
     if (e.type === 'pointerup' &&
         Math.hypot(e.clientX - downX, e.clientY - downY) < 6 &&
-        performance.now() - downT < 700) tryBoardClick(e.clientX, e.clientY);
+        performance.now() - downT < 700) {
+      if (ride && ride.phase === 'ride') tryAlightClick(e.clientX, e.clientY);
+      else tryBoardClick(e.clientX, e.clientY);
+    }
   }
   function onWheel(e) {
     dist *= Math.exp(e.deltaY * 0.001);
@@ -524,6 +527,46 @@ export function createWalkMode(opts) {
   function avatarLocalLx(info) {
     const ox = x - info.pos[0], oz = z + info.pos[1];
     return ox * Math.cos(info.yaw) - oz * Math.sin(info.yaw);
+  }
+
+  // Vehicle-local <-> world for the ride cabin. Local +Z is travel
+  // forward, local -X is the door (right) side (see models.js).
+  // world offset = lx*(cos yaw, -sin yaw) + lz*(sin yaw, cos yaw) in (x, z)
+  function localFromWorld(info, wx, wz) {
+    const ox = wx - info.pos[0], oz = wz + info.pos[1];
+    const cy = Math.cos(info.yaw), sy = Math.sin(info.yaw);
+    return { lx: ox * cy - oz * sy, lz: ox * sy + oz * cy };
+  }
+  function worldFromLocal(info, lx, lz) {
+    const cy = Math.cos(info.yaw), sy = Math.sin(info.yaw);
+    return [info.pos[0] + lx * cy + lz * sy,
+      -info.pos[1] + (-lx * sy + lz * cy)];
+  }
+  // local z of each door opening in this vehicle's frame
+  function doorLocalZs(info) {
+    return (info.doors || []).map((d) => localFromWorld(info, d[0], -d[1]).lz);
+  }
+  function nearestDoorIdx(info, lx, lz) {
+    const zs = doorLocalZs(info);
+    let bi = 0, bd = Infinity;
+    zs.forEach((dz, i) => {
+      const d = Math.abs(dz - lz);
+      if (d < bd) { bd = d; bi = i; }
+    });
+    return bi;
+  }
+  // cabin interior bounds for the avatar: walls at lx +/-1.25, ends
+  // +/-9.0; the bellows (solid trim box, local z -2.0..-0.8) is a wall
+  const CAB_LX = 0.95, CAB_LZ = 8.55;
+  const BELLOWS = [-2.35, -0.55];
+  function inBellows(lz) { return lz > BELLOWS[0] && lz < BELLOWS[1]; }
+  // keep a camera point inside the cabin (and off the bellows, staying
+  // on the avatar's side of it)
+  function clampCamLocal(info, lx, lz, avatarLz) {
+    lx = Math.max(-1.15, Math.min(1.15, lx));
+    lz = Math.max(-8.65, Math.min(8.65, lz));
+    if (inBellows(lz)) lz = avatarLz < -1.45 ? BELLOWS[0] : BELLOWS[1];
+    return { lx, lz };
   }
 
   function insideAnyBuilding(px, pz) {
@@ -656,11 +699,73 @@ export function createWalkMode(opts) {
     startBoarding();
   }
   function updateHoverCursor(e) {
-    if (!camera || ride) return;
+    if (!camera) return;
     const now = performance.now();
     if (now - hoverT < 90) return;
     hoverT = now;
+    if (ride && ride.phase === 'ride') {
+      canvas.style.cursor = alightableAt(e.clientX, e.clientY) ? 'pointer' : '';
+      return;
+    }
+    if (ride) { canvas.style.cursor = ''; return; }
     canvas.style.cursor = boardableAt(e.clientX, e.clientY) ? 'pointer' : '';
+  }
+
+  // ---------------------------------------------------- click-to-alight
+  // While riding and the bus holds with open doors, a click through an
+  // open doorway (right side plane, door zone, y band, and no vehicle
+  // geometry beyond it — i.e. looking out, not at a seat/wall/window)
+  // gets the avatar out at that door. A mid-cabin window click fails
+  // the door-zone test; a click at a closed door fails the hold/open
+  // gate. Avatar must be within 4 m (local z) of that door.
+  function alightableAt(cx, cy) {
+    if (!active || !ride || ride.phase !== 'ride' || !camera ||
+        !traffic || !traffic.doorPick || !traffic.vehicleInfo) return null;
+    const info = traffic.vehicleInfo(ride.vehicle);
+    if (!info || !info.holding || info.doorOpen <= 0.5) return null;
+    if (ride.lx == null) return null;
+    const rect = canvas.getBoundingClientRect();
+    boardNdc.set(((cx - rect.left) / rect.width) * 2 - 1,
+      -((cy - rect.top) / rect.height) * 2 + 1);
+    boardRay.setFromCamera(boardNdc, camera);
+    const o = boardRay.ray.origin, d = boardRay.ray.direction;
+    const ox = o.x - info.pos[0], oz = o.z + info.pos[1];
+    const sy = Math.sin(info.yaw), cY = Math.cos(info.yaw);
+    const lx0 = ox * cY - oz * sy, lz0 = ox * sy + oz * cY;
+    const ldx = d.x * cY - d.z * sy, ldz = d.x * sy + d.z * cY;
+    const doorZs = doorLocalZs(info);
+    let crossT = Infinity, doorIdx = -1;
+    if (Math.abs(ldx) > 1e-9) {
+      const t = (-1.25 - lx0) / ldx; // right side plane only
+      if (t > 0) {
+        const y = o.y + d.y * t, lz = lz0 + ldz * t;
+        if (y >= 0.84 && y <= 2.45) {
+          doorZs.forEach((dzv, i) => {
+            if (Math.abs(lz - dzv) <= 0.75 && t < crossT) {
+              crossT = t; doorIdx = i;
+            }
+          });
+        }
+      }
+    }
+    if (doorIdx < 0) return null;
+    if (Math.abs(ride.lz - doorZs[doorIdx]) > 4) return null;
+    // no vehicle mesh of this bus beyond the doorway plane: the ray
+    // really leaves the cabin (not hitting the far wall/seat behind)
+    const pick = traffic.doorPick();
+    if (pick.vehicleMeshes && pick.vehicleOfMesh) {
+      const hits = boardRay.intersectObjects(pick.vehicleMeshes, false);
+      if (hits.some((h) =>
+          pick.vehicleOfMesh(h.object, h.instanceId) === ride.vehicle &&
+          h.distance > crossT - 0.05)) return null;
+    }
+    return { doorIdx };
+  }
+  function tryAlightClick(cx, cy) {
+    const a = alightableAt(cx, cy);
+    if (!a) return;
+    ride.doorIdx = a.doorIdx;
+    startAlighting();
   }
 
   function startBoarding() {
@@ -672,7 +777,7 @@ export function createWalkMode(opts) {
     // hold the bus FIRST so it cannot leave while the avatar walks to it
     v.avatarHold = true;
     ride = { phase: 'board', vehicle: v, doorIdx: boardHit.doorIdx,
-      tx: 0, tz: 0, lastDoor: null };
+      tx: 0, tz: 0, lastDoor: null, lx: 0, lz: 0 };
     boardHit = null;
     promptMode = null;
     hidePrompt();
@@ -746,13 +851,19 @@ export function createWalkMode(opts) {
       const d = Math.hypot(dx, dz);
       const step = 1.4 * dt;
       if (d <= step || d < 1e-6) {
-        // arrived: hide the avatar, release the hold, start riding
+        // arrived: step just inside the door (lx -0.85, door's local z),
+        // release the hold, start riding — lx/lz is the ride position
+        // from here on, re-anchored to the moving vehicle every frame
         x = ride.tx; z = ride.tz;
         v.avatarHold = false;
         root.visible = false;
+        const dl = localFromWorld(info, ride.tx, ride.tz);
         ride = { phase: 'ride', vehicle: v, doorIdx: ride.doorIdx,
-          tx: 0, tz: 0, lastDoor: [x, z], yawRef: info.yaw };
-        orbitYaw = info.yaw + Math.PI; // camera settles behind the vehicle
+          tx: 0, tz: 0, lastDoor: [x, z], yawRef: info.yaw,
+          lx: -0.85,
+          lz: Math.max(-CAB_LZ, Math.min(CAB_LZ, dl.lz)) };
+        yaw = info.yaw; // face travel until the player turns
+        orbitYaw = info.yaw + Math.PI; // camera behind him, orbiting
         showPanel();
       } else {
         x += (dx / d) * step;
@@ -764,11 +875,25 @@ export function createWalkMode(opts) {
       return;
     }
     if (ride.phase === 'ride') {
+      if (ride.lx == null) { // safety: re-derive cabin pos from world
+        const loc = localFromWorld(info, x, z);
+        ride.lx = Math.max(-CAB_LX, Math.min(CAB_LX, loc.lx));
+        ride.lz = Math.max(-CAB_LZ, Math.min(CAB_LZ, loc.lz));
+      }
+      // camera keeps its cabin-relative angle as the vehicle turns
+      let dY = info.yaw - (ride.yawRef || info.yaw);
+      while (dY > Math.PI) dY -= 2 * Math.PI;
+      while (dY < -Math.PI) dY += 2 * Math.PI;
+      orbitYaw += dY;
+      ride.yawRef = info.yaw;
+      // alight at the nearest door — walking to a door changes it
+      ride.doorIdx = nearestDoorIdx(info, ride.lx, ride.lz);
       ride.lastDoor = doorWorld(info, ride.doorIdx);
       // panel: route + next stop (updated only when the text changes)
       setPanelText('Traseu: ' + info.routeRef +
         ' · Următoarea stație: ' + info.nextStopName);
-      // "Coboară" at every stop where the bus holds
+      // "Coboară" at every stop where the bus holds (plus click-through
+      // an open door, see alightableAt)
       if (info.holding) {
         if (promptMode !== 'alight') {
           promptMode = 'alight';
@@ -777,6 +902,39 @@ export function createWalkMode(opts) {
       } else {
         promptMode = null;
         hidePrompt();
+      }
+      // interior movement: WASD/arrows + joystick, camera-relative
+      // (same basis as ground walking, orbitYaw tracks the cabin).
+      // Idle => animMove 0: no walking in place while riding.
+      let f = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) -
+              (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
+      let s = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) -
+              (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
+      const run = keys.has('ShiftLeft') || keys.has('ShiftRight');
+      f += -joyY; s += joyX;
+      let il = Math.hypot(f, s);
+      if (il > 1) { f /= il; s /= il; il = 1; }
+      const speed = run ? 3.5 : 1.4;
+      const mx = -Math.sin(orbitYaw) * f + Math.cos(orbitYaw) * s;
+      const mz = -Math.cos(orbitYaw) * f - Math.sin(orbitYaw) * s;
+      if (il > 0.01) {
+        avatarSpeed = speed; avatarMoving = true;
+        const cy = Math.cos(info.yaw), sy = Math.sin(info.yaw);
+        const dlx = mx * cy - mz * sy, dlz = mx * sy + mz * cy;
+        ride.lx = Math.max(-CAB_LX, Math.min(CAB_LX, ride.lx + dlx * speed * dt));
+        const nlz = ride.lz + dlz * speed * dt;
+        // bellows is a wall: block the longitudinal move into it
+        if (!inBellows(nlz)) ride.lz = Math.max(-CAB_LZ, Math.min(CAB_LZ, nlz));
+        let dYaw = Math.atan2(mx, mz) - yaw;
+        while (dYaw > Math.PI) dYaw -= 2 * Math.PI;
+        while (dYaw < -Math.PI) dYaw += 2 * Math.PI;
+        const maxTurn = 10 * dt;
+        yaw += Math.max(-maxTurn, Math.min(maxTurn, dYaw));
+        animMove = 1;
+        animFreq = run ? 4.19 * 3.5 : 4.19 * 1.4;
+      } else {
+        avatarSpeed = 0; avatarMoving = false;
+        animMove = 0;
       }
       return;
     }
@@ -854,25 +1012,29 @@ export function createWalkMode(opts) {
     }
     const phase = ride ? ride.phase : null;
     if (phase === 'ride') {
-      // aboard: stand the avatar inside the cabin, 1.4 m ahead of the
-      // interior camera (see the camera block below), facing travel
+      // aboard: anchor the cabin-local position (set by rideStep's
+      // interior movement) to the moving vehicle, facing his own yaw
       const info = traffic && traffic.vehicleInfo
         ? traffic.vehicleInfo(ride.vehicle) : null;
-      if (info) {
-        // RotationY(yaw) maps local +Z to world (sin yaw, cos yaw)
-        const fx = Math.sin(info.yaw), fz = Math.cos(info.yaw); // world forward
-        // stand in the aisle gap between seat rows (1.5 and 2.85 m)
-        x = info.pos[0] + fx * 2.1;
-        z = -info.pos[1] + fz * 2.1;
-        yaw = info.yaw;
+      if (info && ride.lx != null) {
+        const w = worldFromLocal(info, ride.lx, ride.lz);
+        x = w[0]; z = w[1];
         // cabin floor is ~0.92 m above the road surface the avatar
         // would otherwise stand on
         y += (groundY(x, z) + 0.92 - y) * (1 - Math.exp(-14 * dt));
         root.visible = true;
         root.position.set(x, y, z);
         root.rotation.y = yaw;
+        // write the walk-cycle attributes here too — leaving the last
+        // boarding value (aMove=1) in place made him stride in place
+        // for the whole ride; animMove is 0 when idle, 1 when moving
+        for (const g of animGeoms) {
+          const aM = g.getAttribute('aMove');
+          aM.setX(0, animMove); aM.needsUpdate = true;
+          const aF = g.getAttribute('aFreq');
+          aF.setX(0, animFreq); aF.needsUpdate = true;
+        }
       }
-      animMove = 0;
     } else if (phase !== 'ride') {
       // ground: smooth towards the sampled surface Y (avatar visible while
       // walking / boarding / alighting; hidden while riding)
@@ -901,18 +1063,33 @@ export function createWalkMode(opts) {
           const vx = info.pos[0], vz = -info.pos[1];
           const vy = groundY(vx, vz);
           if (phase === 'ride') {
-            // interior 3rd person: camera in the front cabin behind the
-            // avatar (local z +0.2, avatar at +1.6 m), looking forward
-            // through the cabin and windscreen — snap rigidly to the
-            // vehicle so turns never clip through the bodywork. The
-            // bellows (z -2..-0.8) is behind the camera, not in view.
-            // RotationY(yaw) maps local +Z to world (sin yaw, cos yaw)
-            const fx = Math.sin(info.yaw), fz = Math.cos(info.yaw);
-            camWant.set(vx + fx * 0.2, vy + 2.35, vz + fz * 0.2);
-            lookWant.set(vx + fx * 6, vy + 2.20, vz + fz * 6);
-            camera.position.copy(camWant);
+            // orbit around the avatar (drag = orbitYaw/pitch, wheel =
+            // dist, as on the ground), anchored at him and clamped into
+            // the cabin so orbiting never leaves the vehicle through a
+            // wall; orbitYaw tracks the vehicle yaw (see rideStep)
+            const h = dist * Math.cos(pitch);
+            const upY = 1.7 + dist * Math.sin(pitch);
+            camWant.set(x + Math.sin(orbitYaw) * h, y + upY,
+              z + Math.cos(orbitYaw) * h);
+            const cl = clampCamLocal(info, localFromWorld(info, camWant.x, camWant.z).lx,
+              localFromWorld(info, camWant.x, camWant.z).lz, ride.lx != null ? ride.lz : 0);
+            const cw = worldFromLocal(info, cl.lx, cl.lz);
+            camWant.x = cw[0]; camWant.z = cw[1];
+            const gy = groundY(vx, vz);
+            camWant.y = Math.max(gy + 0.6, Math.min(gy + 2.6, camWant.y));
+            lookWant.set(x, y + 1.35, z);
+            camera.position.lerp(camWant, k);
+            // hard-clamp after the lerp too, or the transient overshoots
+            const cl2 = clampCamLocal(info,
+              localFromWorld(info, camera.position.x, camera.position.z).lx,
+              localFromWorld(info, camera.position.x, camera.position.z).lz,
+              ride.lx != null ? ride.lz : 0);
+            const cw2 = worldFromLocal(info, cl2.lx, cl2.lz);
+            if (cl2.lx !== localFromWorld(info, camera.position.x, camera.position.z).lx ||
+                cl2.lz !== localFromWorld(info, camera.position.x, camera.position.z).lz) {
+              camera.position.x = cw2[0]; camera.position.z = cw2[1];
+            }
             lookTarget.copy(lookWant);
-            ride.yawRef = info.yaw;
           } else {
             let dY = info.yaw - ride.yawRef;
             while (dY > Math.PI) dY -= 2 * Math.PI;
@@ -1034,12 +1211,23 @@ export function createWalkMode(opts) {
     return { doorIdx: b.doorIdx, open: info.doorOpen, holding: info.holding };
   }
 
+  function debugAlightable(cx, cy) {
+    const a = alightableAt(cx, cy);
+    if (!a || !traffic || !traffic.vehicleInfo) return a ? 'no-info' : null;
+    const info = traffic.vehicleInfo(ride.vehicle);
+    return { doorIdx: a.doorIdx, holding: info.holding, doorOpen: info.doorOpen };
+  }
+
   function debugRide() {
     if (!ride) return null;
     const info = traffic && traffic.vehicleInfo
       ? traffic.vehicleInfo(ride.vehicle) : null;
     return {
       phase: ride.phase,
+      lx: ride.lx != null ? +ride.lx.toFixed(3) : null,
+      lz: ride.lz != null ? +ride.lz.toFixed(3) : null,
+      animMove, avatarSpeed, avatarMoving,
+      doorIdx: ride.doorIdx,
       routeRef: info ? info.routeRef : null,
       stopName: info ? info.stopName : null,
       nextStopName: info ? info.nextStopName : null,
@@ -1070,6 +1258,6 @@ export function createWalkMode(opts) {
 
   return {
     setActive, update, getAvatarPos, getMotion, getYaw, setOrbitYaw, facePoint, stepDebug,
-    debugRide, debugBoardable, dispose,
+    debugRide, debugBoardable, debugAlightable, dispose,
   };
 }
