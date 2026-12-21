@@ -22,6 +22,9 @@ by building id as used in the scene (e.g. "w162219173"); they are applied
 after each building is computed (see apply_overrides). The reserved key
 "transitLoops" maps a route ref to the way ids ("w<id>") closing that
 route's terminus loop by hand, in driving order (see apply_transit_loops).
+"roadShifts" shifts the interior vertices of a misplaced OSM road by
+(dx, dy) metres, keeping its end points on their junctions
+(see apply_road_shifts).
 
 Standard library only. Usage: python3 scripts/build_scene.py
 """
@@ -105,8 +108,9 @@ BUILDING_DETAIL_KEYS = (
 OVERRIDE_FIELDS = ("levels", "h", "minH", "name", "type", "addr", "roof", "colour")
 # reserved overrides.json keys that are not building ids: "transitLoops"
 # maps a route ref to the way ids ("w<id>") closing the route's terminus
-# loop by hand, in driving order (see apply_transit_loops).
-RESERVED_OVERRIDE_KEYS = ("transitLoops", "extraRoads")
+# loop by hand, in driving order (see apply_transit_loops); "roadShifts"
+# shifts interior vertices of a misplaced OSM road (see apply_road_shifts).
+RESERVED_OVERRIDE_KEYS = ("transitLoops", "extraRoads", "roadShifts")
 
 
 # --------------------------------------------------------------------------
@@ -1025,6 +1029,38 @@ def apply_overrides(buildings, overrides):
     return n_applied, missing
 
 
+def apply_road_shifts(roads, overrides):
+    """Shift interior vertices of misplaced OSM roads (data/overrides.json
+    "roadShifts", keyed by road id as used in the scene).
+
+    Each entry is {"dx": metres east, "dy": metres north}; only interior
+    vertices move, so the first/last points stay on the junctions they
+    share with neighbouring roads. Roads with fewer than 3 points have
+    no interior to shift and are left alone. Returns
+    (n_applied, missing_ids).
+    """
+    by_id = {r["id"]: r for r in roads}
+    n_applied = 0
+    missing = []
+    for rid in sorted((overrides or {}).get("roadShifts") or {}):
+        shift = (overrides or {}).get("roadShifts", {}).get(rid) or {}
+        r = by_id.get(rid)
+        if r is None:
+            missing.append(rid)
+            continue
+        try:
+            dx, dy = float(shift["dx"]), float(shift["dy"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if len(r["pts"]) < 3:
+            continue
+        r["pts"][1:-1] = [
+            [round(p[0] + dx, 1), round(p[1] + dy, 1)] for p in r["pts"][1:-1]
+        ]
+        n_applied += 1
+    return n_applied, missing
+
+
 # --------------------------------------------------------------------------
 # main build
 
@@ -1197,6 +1233,10 @@ def build_scene(elements, extra_elements=None, overrides=None):
                 road["noPark"] = True
             roads.append(road)
 
+    # misplaced OSM roads: shift interior vertices only, keeping the end
+    # points on their junctions (data/overrides.json "roadShifts")
+    apply_road_shifts(roads, overrides)
+
     # big land-use areas first
     areas.sort(key=lambda a: -abs(signed_area(a["ring"])))
 
@@ -1326,6 +1366,10 @@ def main():
         print("overrides applied: %d/%d" % (n_applied, len(bkeys)))
         for k in sorted(k for k in bkeys if k not in ids):
             print("warning: override id %s not found in scene" % k)
+        rids = {r["id"] for r in scene["roads"]}
+        for k in sorted((overrides or {}).get("roadShifts") or {}):
+            if k not in rids:
+                print("warning: roadShift id %s not found in scene" % k)
     print("roads: %d  rails: %d  areas: %d" % (s["roads"], s["rails"], s["areas"]))
     if s["bbox"]:
         minx, miny, maxx, maxy = s["bbox"]

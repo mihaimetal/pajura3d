@@ -3,6 +3,9 @@
   "transitLoops": {
     "86": ["w23695025", "w472226192", "w451339936", "w451344352"]
   },
+  "roadShifts": {
+    "w237727204": {"dx": -9.5, "dy": 9.0, "note": "OSM parking_aisle in front of retail w162217274 sits ~11 m south of where it runs: middle run should pass 44.48292,26.05162, not 44.48284,26.05174. Ends stay on Strada Pajurei."}
+  },
   "extraRoads": [
     {
       "id": "local-pajurei-pavilion-access",
