@@ -591,6 +591,11 @@ export function createWalkMode(opts) {
 
   // ---------------------------------------------------- 25: click-to-board
   const BOARD_REACH = 4; // m from the avatar to a door it may board through
+  // vehicleAtStop measures from the front-section centre, not a door: the
+  // front door sits 7.15 m forward (+1.25 lateral), so an avatar within
+  // BOARD_REACH of it can be ~11.3 m from the centre. 12 finds all three
+  // doors; BOARD_REACH still gates which door is boardable.
+  const STOP_SEARCH_R = 12;
   const boardRay = new THREE.Raycaster();
   const boardNdc = new THREE.Vector2();
   let hoverT = 0;
@@ -603,7 +608,7 @@ export function createWalkMode(opts) {
     if (!traffic || !traffic.vehicleAtStop || !traffic.vehicleInfo) {
       boardHit = null; return;
     }
-    const hit = traffic.vehicleAtStop([x, -z], 6); // scene y = -world z
+    const hit = traffic.vehicleAtStop([x, -z], STOP_SEARCH_R); // scene y = -world z
     let bestDoor = -1, bestD = Infinity;
     if (hit) {
       for (let di = 0; di < hit.doors.length; di++) {
@@ -653,7 +658,7 @@ export function createWalkMode(opts) {
     // behind that plane. A window / panel crossing fails the door-zone
     // test, so clicking mid-cabin does not board.
     if (traffic.vehicleAtStop) {
-      const near = traffic.vehicleAtStop([x, -z], 6);
+      const near = traffic.vehicleAtStop([x, -z], STOP_SEARCH_R);
       if (near) {
         const info = traffic.vehicleInfo(near.vehicle);
         if (info && info.holding && info.doorOpen > 0.5 &&

@@ -3270,7 +3270,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           holdT0: 0,     // simTime of the current hold entry
           holds: new Int32Array(r.stops.length),
           holdT: new Float64Array(r.stops.length).fill(-99),
-          doors: [[0, 0], [0, 0]], // scene-coord door positions, per frame
+          doors: [[0, 0], [0, 0], [0, 0]], // scene-coord door positions, per frame: [middle, rear, front]
           doorOpen: 0,   // 24: 0..1 slide-open amount (eased toward the hold state)
           lastPose: { x: 0, y: 0, yaw: 0 },
           color: r.mode === 'tram'
@@ -4232,11 +4232,13 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       }
 
       // 22c: door world positions — RIGHT side only (local x = -1.25,
-      // facing +Z the right hand is -X). One front-section door (local z
-      // 0.35, front pose) and one rear-section door (local z -4.80, rear
-      // pose) — the actual openings, on the wall plane, so boarding walks
-      // to the doorway instead of through the centreline. Scene forward =
-      // (sin yaw, -cos yaw); scene right = (-cos yaw, -sin yaw).
+      // facing +Z the right hand is -X). All three openings from
+      // models.js doorZ: middle (local z 0.35) and front (7.15) on the
+      // front pose, rear (-4.80) on the rear pose — on the wall plane, so
+      // boarding walks to the doorway instead of through the centreline.
+      // Scene forward = (sin yaw, -cos yaw); scene right = (-cos yaw,
+      // -sin yaw). Index order is [middle, rear, front] (front appended
+      // last so existing 0/1 consumers keep their meaning).
       {
         const doorAt = (cx, cy, yaw, lz) => {
           const sY = Math.sin(yaw), cY = Math.cos(yaw);
@@ -4244,6 +4246,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         };
         b.doors[0] = doorAt(fpx, fpy, fyaw, 0.35);
         b.doors[1] = doorAt(rcx, rcy, tr.th, -4.80);
+        b.doors[2] = doorAt(fpx, fpy, fyaw, 7.15);
       }
 
       // 24: doors slide open while the vehicle holds at a stop (avatarHold
