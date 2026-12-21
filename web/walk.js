@@ -555,9 +555,12 @@ export function createWalkMode(opts) {
     });
     return bi;
   }
-  // cabin interior bounds for the avatar: walls at lx +/-1.25, ends
-  // +/-9.0; the bellows (solid trim box, local z -2.0..-0.8) is a wall
-  const CAB_LX = 0.95, CAB_LZ = 8.55;
+  // cabin interior bounds for the avatar: ends +/-9.0; the bellows
+  // (solid trim box, local z -2.0..-0.8) is a wall. Laterally the avatar
+  // walks the central aisle only: side benches start at |lx| = 0.61 and
+  // the avatar's half shoulder-span is 0.28 m, so CAB_LX = 0.35 keeps
+  // him in the 1.22 m aisle instead of through the seat blocks.
+  const CAB_LX = 0.35, CAB_LZ = 8.55;
   const BELLOWS = [-2.35, -0.55];
   function inBellows(lz) { return lz > BELLOWS[0] && lz < BELLOWS[1]; }
   // keep a camera point inside the cabin (and off the bellows, staying
@@ -851,7 +854,9 @@ export function createWalkMode(opts) {
       const d = Math.hypot(dx, dz);
       const step = 1.4 * dt;
       if (d <= step || d < 1e-6) {
-        // arrived: step just inside the door (lx -0.85, door's local z),
+        // arrived: step just inside the door, into the aisle (lx -0.30,
+        // door's local z) — door zones have no benches, but the aisle
+        // clamp applies from the first ride frame
         // release the hold, start riding — lx/lz is the ride position
         // from here on, re-anchored to the moving vehicle every frame
         x = ride.tx; z = ride.tz;
@@ -860,7 +865,7 @@ export function createWalkMode(opts) {
         const dl = localFromWorld(info, ride.tx, ride.tz);
         ride = { phase: 'ride', vehicle: v, doorIdx: ride.doorIdx,
           tx: 0, tz: 0, lastDoor: [x, z], yawRef: info.yaw,
-          lx: -0.85,
+          lx: -0.30,
           lz: Math.max(-CAB_LZ, Math.min(CAB_LZ, dl.lz)) };
         yaw = info.yaw; // face travel until the player turns
         orbitYaw = info.yaw + Math.PI; // camera behind him, orbiting

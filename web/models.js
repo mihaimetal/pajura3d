@@ -535,10 +535,17 @@ function buildTransit(THREE, kind, lod) {
     // interior: floor, ceiling, transverse seat rows (skip door zones)
     interior.push(partBox(THREE, W - 0.24, 0.08, len - 0.10, 0, 0.88, cz, '#c8cdd2'));
     interior.push(partBox(THREE, W - 0.24, 0.06, len - 0.10, 0, 2.68, cz, '#e8eaec'));
+    // Side benches, not a full-width bench: one 0.52 m block per side
+    // (x 0.61..1.13, flush with the floor edge) leaves a 1.22 m clear
+    // aisle between the inner faces — the avatar's shoulder span is
+    // 0.57 m, so the aisle fits him with 0.65 m to spare. Backrests
+    // face forward (+Z), as before, just split the same way.
     for (let z = z0 + 0.95; z <= z1 - 0.95; z += 1.35) {
       if (doorZ.some((dz) => Math.abs(z - dz) < 0.85)) continue;
-      interior.push(partBox(THREE, W - 0.5, 0.18, 0.42, 0, 1.15, z, '#46689a'));    // cushion
-      interior.push(partBox(THREE, W - 0.5, 0.70, 0.12, 0, 1.75, z - 0.30, '#3c5f8c')); // backrest (top into the glass band)
+      for (const sx of [1, -1]) {
+        interior.push(partBox(THREE, 0.52, 0.18, 0.42, sx * 0.87, 1.15, z, '#46689a'));    // cushion
+        interior.push(partBox(THREE, 0.52, 0.70, 0.12, sx * 0.87, 1.75, z - 0.30, '#3c5f8c')); // backrest
+      }
     }
   };
   section(-0.8, 9.0, true);
