@@ -2407,16 +2407,85 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   ];
   for (let i = 0; i < nPeople; i++) {
     const p = people[i];
-    // adults 0.90-1.13 (~1.60-2.01 m), ~8% children 0.68 (~1.21 m)
-    p.scale = rng() < 0.08 ? 0.68 : 0.90 + rng() * 0.23;
-    // children always casual (the heavy/brisk builds read as adults)
-    if (p.scale < 0.8) p.variant = 0;
+    // Age / sex / size: ~12% children, ~10% teens, ~68% adults, ~10%
+    // seniors; heights (GLB ~1.78 m at scale 1) differ by sex and age.
+    p.sex = rng() < 0.5 ? 'f' : 'm';
+    const ageR = rng();
+    p.age = ageR < 0.12 ? 'child' : ageR < 0.22 ? 'teen' : ageR < 0.90 ? 'adult' : 'senior';
+    let h;
+    if (p.age === 'child') h = 1.10 + rng() * 0.25;
+    else if (p.age === 'teen') h = 1.45 + rng() * 0.20;
+    else if (p.age === 'senior') h = p.sex === 'f' ? 1.48 + rng() * 0.18 : 1.62 + rng() * 0.20;
+    else h = p.sex === 'f' ? 1.52 + rng() * 0.26 : 1.65 + rng() * 0.27;
+    p.scale = h / 1.78;
+    if (!p.wait) {
+      p.speed = p.age === 'child' ? 1.1 + rng() * 0.4
+        : p.age === 'teen' ? 1.2 + rng() * 0.6
+        : p.age === 'senior' ? 0.8 + rng() * 0.3
+        : 1.0 + rng() * 0.7;
+    }
+    // Children/teens always casual; seniors mostly heavy (slow build);
+    // adults spread across the three gait variants.
+    if (p.age === 'child' || p.age === 'teen') p.variant = 0;
+    else if (p.age === 'senior') p.variant = rng() < 0.55 ? 1 : 0;
     else {
       const r = rng();
       p.variant = r < 0.5 ? 0 : r < 0.75 ? 1 : 2;
     }
     p._px = 0; p._py = 0; p._pz = 0; p._yaw = 0; p._fade = 1;
-    p._moving = false; p._speed = 0;
+    p._moving = false; p._speed = 0; p._eff = 0;
+  }
+  // Per-person outfits: the GLBs ship one outfit each (all blue-grey), so
+  // recolor each clone's vertex colours by dominant joint — head/neck skin,
+  // chest+arms shirt, pelvis+legs trousers, feet shoes. Skin tone and
+  // outfit are drawn per person, so neighbours no longer match.
+  const SKIN_TONES = [
+    [0.93, 0.78, 0.63], [0.87, 0.68, 0.51], [0.73, 0.53, 0.39],
+    [0.57, 0.41, 0.30], [0.43, 0.31, 0.23], [0.31, 0.22, 0.17],
+  ];
+  // [shirt, trousers, shoes]
+  const OUTFITS = [
+    [[0.75, 0.28, 0.24], [0.22, 0.25, 0.32], [0.15, 0.14, 0.13]],
+    [[0.18, 0.42, 0.55], [0.85, 0.83, 0.78], [0.20, 0.18, 0.16]],
+    [[0.25, 0.52, 0.28], [0.20, 0.20, 0.22], [0.35, 0.25, 0.18]],
+    [[0.85, 0.72, 0.25], [0.30, 0.28, 0.24], [0.18, 0.17, 0.16]],
+    [[0.55, 0.30, 0.65], [0.25, 0.25, 0.30], [0.12, 0.12, 0.12]],
+    [[0.90, 0.88, 0.84], [0.35, 0.33, 0.30], [0.25, 0.20, 0.15]],
+    [[0.12, 0.12, 0.14], [0.12, 0.12, 0.14], [0.10, 0.10, 0.10]],
+    [[0.85, 0.45, 0.20], [0.45, 0.42, 0.35], [0.20, 0.16, 0.12]],
+    [[0.20, 0.55, 0.52], [0.30, 0.30, 0.34], [0.16, 0.15, 0.14]],
+    [[0.70, 0.70, 0.72], [0.25, 0.28, 0.38], [0.30, 0.24, 0.18]],
+    [[0.35, 0.35, 0.40], [0.55, 0.52, 0.45], [0.22, 0.18, 0.14]],
+    [[0.92, 0.55, 0.55], [0.20, 0.22, 0.30], [0.15, 0.14, 0.13]],
+    [[0.15, 0.30, 0.65], [0.60, 0.58, 0.52], [0.18, 0.17, 0.16]],
+    [[0.80, 0.80, 0.78], [0.15, 0.15, 0.16], [0.35, 0.28, 0.20]],
+    [[0.45, 0.60, 0.30], [0.28, 0.24, 0.20], [0.14, 0.13, 0.12]],
+    [[0.65, 0.25, 0.40], [0.22, 0.22, 0.26], [0.16, 0.15, 0.14]],
+  ];
+  function recolorPerson(mesh) {
+    const geo = mesh.geometry;
+    const col = geo.attributes.color;
+    const ji = geo.attributes.skinIndex, w = geo.attributes.skinWeight;
+    if (!col || !ji || !w) return;
+    const bones = mesh.skeleton.bones;
+    const skin = SKIN_TONES[(rng() * SKIN_TONES.length) | 0];
+    const out = OUTFITS[(rng() * OUTFITS.length) | 0];
+    const partColor = (name) => {
+      if (name === 'head' || name === 'neck') return skin;
+      if (name === 'foot') return out[2];
+      if (name === 'pelvis' || name === 'thigh' || name === 'shin') return out[1];
+      return out[0]; // chest, upper_arm, forearm, hand
+    };
+    const jiA = ji.array, wA = w.array;
+    const n = col.count;
+    for (let v = 0; v < n; v++) {
+      let k = 0;
+      for (let j = 1; j < 4; j++) if (wA[v * 4 + j] > wA[v * 4 + k]) k = j;
+      const c = partColor(bones[jiA[v * 4 + k]].name);
+      const jit = 0.92 + rng() * 0.16;
+      col.setXYZ(v, Math.min(1, c[0] * jit), Math.min(1, c[1] * jit), Math.min(1, c[2] * jit));
+    }
+    col.needsUpdate = true;
   }
   const peopleAvatars = new Array(nPeople).fill(null);
   let peopleAvatarsReady = false;
@@ -2440,11 +2509,13 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         if (o.isMesh) {
           o.castShadow = true;
           // Own material per person (clones share the source material);
-          // a near-white tint multiplies the vertex colours so neighbours
-          // don't all wear the identical outfit.
+          // white so the per-person vertex recolor below is what you see.
           o.material = o.material.clone();
-          _col.setHSL(rng() * 0.08, 0.06 + rng() * 0.08, 0.82 + rng() * 0.18);
-          o.material.color.copy(_col);
+          o.material.color.setRGB(1, 1, 1);
+          if (o.isSkinnedMesh) {
+            o.geometry = o.geometry.clone(); // private copy to recolor
+            recolorPerson(o);
+          }
         }
       });
       root.add(model);
@@ -2484,7 +2555,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         a.mixer.update(rng() * 1.0);
       }
       a.mixer.timeScale = p._moving
-        ? Math.min(2.2, Math.max(0.4, p._speed / a.baked)) : 0;
+        ? Math.min(1.7, Math.max(0.35, p._speed / a.baked)) : 0;
       a.mixer.update(dt);
     }
   }
@@ -2586,6 +2657,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     }
     for (let i = 0; i < nPeople; i++) {
       const p = people[i];
+      p._eff = 0; // effective speed this tick; renderPeople paces the clip to it
       if (p.board) {
         // 22c boarding, mirroring p.enter: phase 0 walks straight from the
         // current world position to the door at BOARD_WALK_V, phase 1
@@ -2678,6 +2750,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         // second vehicle behind cannot flip the walker straight back.
         p.retreatT -= dt;
         p.s += p.dir * p.speed * dt;
+        p._eff = p.speed;
       } else {
         // Give way: keep separation from neighbours on the same footway
         // (follow the walker ahead, ease off head-on), pause when a vehicle
@@ -2737,6 +2810,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           } else p.dodge = chosen;
         }
         p.s += p.dir * eff * dt;
+        p._eff = eff;
         if (p.s >= p.path.len - 0.3 || p.s <= 0.3) {
           // At a path end that has a spawn portal (an outside end) the
           // walker despawns and reappears at a portal (outside, walking in);
@@ -2871,8 +2945,14 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       // Record the pose for renderPeople (GLB avatars); _fade shrinks the
       // person at doors / aboard vehicles instead of the old zero matrix.
       p._px = px; p._py = py; p._pz = pz; p._yaw = yawD; p._fade = scale;
-      p._moving = !p.wait && !p.riding && (p.speed > 0 || p.board || p.alight || p.enter);
-      p._speed = p.board || p.alight || p.enter ? 1.2 : (p.speed || 0);
+      // Door phases walk at 1.2 m/s; plain walkers use the effective speed
+      // actually achieved this tick (neighbour/vehicle caps included), so
+      // the clip's stride rate matches ground speed instead of sliding.
+      const doorWalk = (p.board && p.board.phase === 0) ||
+        (p.alight && p.alight.phase === 1) ||
+        (p.enter && (p.enter.phase === 0 || p.enter.phase === 4));
+      p._moving = !p.wait && !p.riding && (doorWalk || (p._eff || 0) > 0.02);
+      p._speed = doorWalk ? 1.2 : (p._eff || 0);
     }
   }
 
