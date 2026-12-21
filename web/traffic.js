@@ -741,6 +741,12 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     const d = driv[di];
     if (!PARKABLE.has(d.kind) || d.noPark) continue;
     if (d.path.len < 60) continue;
+    // A parked car must clear BOTH driving lanes by the 1.2 m lateral
+    // threshold carFollowLimit uses: on narrow roads the kerb-side spot
+    // (w/2 - 1.15) sits only ~0.35 m off the same-direction lane, so the
+    // follower brakes to a stop behind a static car forever. Only park
+    // where the kerb spot clears the moving lane by >= 1.2 m.
+    if (d.w / 2 - 1.15 - Math.min(d.w * LANE_K, 3.4) < 1.2) continue;
     let s = 12 + rng() * 10;
     let perRoad = 0;
     while (s < d.path.len - 12 && nParked < nParkTarget && perRoad < 10) {
@@ -1640,8 +1646,9 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       return out;
     }
     const seg = posAt(p.path, p.s, p.seg, _P);
-    out.x = _P.x + p.path.segDY[seg] * p.off;
-    out.y = _P.y - p.path.segDX[seg] * p.off;
+    const effOff = p.off + (p.dodge || 0);
+    out.x = _P.x + p.path.segDY[seg] * effOff;
+    out.y = _P.y - p.path.segDX[seg] * effOff;
     return out;
   }
 
@@ -1724,6 +1731,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       // alighters are still flagged riding but are visible walking door->home;
       // only purely hidden riders (scale 0 aboard) are skipped
       if (p.riding && !p.alight) continue;
+      // waiting passengers stand still at stops (off the carriageway by
+      // placement); braking for them would hold the car forever while the
+      // bus approaches — the bus handles them, cars pass
+      if (p.wait) continue;
       personScenePos(p, _PP);
       const rx = _PP.x - c._x, ry = _PP.y - c._y;
       const along = rx * hx + ry * hy;
@@ -1775,7 +1786,12 @@ export function createTraffic(THREE, scene, data, opts = {}) {
 
   // Junction give-way: wait at the endpoint until no other vehicle is near
   // the entry point, so a turning car never sweeps through crossing traffic.
-  function junctionClear(c, flag) {
+  // A stopped car inside the radius is yielding (carObstacleLimit brakes it
+  // for us, or it is queued behind us) — holding for it too would deadlock:
+  // it waits for us to leave, we wait for it to leave. Only moving cars and
+  // turning cars block; startCarTurn re-checks the entry before committing,
+  // and falls back to a hairpin when every continuation is occupied.
+  function junctionClear(c, flag, ci) {
     const d = driv[c.di];
     const pn = d.path.n;
     const ex = flag === 1 ? d.path.px[pn - 1] : d.path.px[0];
@@ -1788,9 +1804,15 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     for (let i = 0; i < nCars; i++) {
       const o = cars[i];
       if (o === c || o.parked || o._x == null) continue;
+      if (!o.turn && (o.turn ? o.turn.v : o.v) < 0.5) continue; // stopped: yielding
       if (Math.hypot(o._x - px, o._y - py) < 7.5) return false;
     }
     for (const b of buses) {
+      // a stopped bus that is not dwelling at a stop or swinging at a
+      // terminus is itself waiting (usually on us) — holding for it too
+      // would deadlock nose-to-nose: we wait for it to leave, it waits
+      // for us to leave. Turn away and it proceeds.
+      if (b.v < 0.1 && b.dwell <= 0 && !b.swing && !b.loopRun) continue;
       if (b.lastPose && Math.hypot(b.lastPose.x - px, b.lastPose.y - py) < 10) return false;
     }
     return true;
@@ -1835,7 +1857,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
             logSpawnEvent('car-despawn', ex, ey);
             applyCarPortal(c, portal);
             logSpawnEvent('car-spawn', portal.x, portal.y);
-          } else if (junctionClear(c, flag)) {
+          } else if (junctionClear(c, flag, i)) {
             startCarTurn(c, flag);
           } else {
             // give way at the junction: hold at the endpoint until the
@@ -2444,6 +2466,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     p.dir = portal.flag === 0 ? 1 : -1; // walk onto the path from the end
     p.s = portal.flag === 0 ? 1 : portal.item.path.len - 1;
     p.seg = 0;
+    p.dodge = 0; p.retreatT = 0; // fresh path: no sidestep carried over
     p.enter = null; // done entering: back to walking
     if (portal.kind === 'edge') {
       const side = rng() < 0.5 ? 1 : -1;
@@ -2509,7 +2532,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         best.roadIdx = free.roadIdx;
         best.path = free.path;
         best.s = free.s; best.s0 = free.s;
-        best.off = free.off; best.y = free.y;
+        best.off = free.off; best.y = free.y; best.dodge = 0; best.retreatT = 0;
         best.seg = 0;
         best.dir = rng() < 0.5 ? 1 : -1;
         best.bobF = 1.0 + rng() * 0.8;
@@ -2606,17 +2629,24 @@ export function createTraffic(THREE, scene, data, opts = {}) {
             }
           }
         }
+      } else if (p.retreatT > 0) {
+        // Retreat lock: keep walking back after a no-escape reversal so a
+        // second vehicle behind cannot flip the walker straight back.
+        p.retreatT -= dt;
+        p.s += p.dir * p.speed * dt;
       } else {
         // Give way: keep separation from neighbours on the same footway
         // (follow the walker ahead, ease off head-on), pause when a vehicle
         // is alongside, and never step into a building footprint.
         let eff = p.speed;
+        p._hold = null;
         for (const o of people) {
           if (o === p || o.riding || o.board || o.alight || o.enter) continue;
           if (o.path !== p.path) continue;
           const gap = (o.s - p.s) * p.dir;
           if (o.dir === p.dir) {
             if (gap > 0.3 && gap < 2.2 && Math.abs(o.off - p.off) < 1.0) {
+              if (gap < 1.0) p._hold = 'neigh';
               eff = Math.min(eff, gap < 1.0 ? 0 : 0.6);
             }
           } else if (Math.abs(gap) < 1.5 && Math.abs(o.off - p.off) < 0.8) {
@@ -2627,11 +2657,40 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           // Pause at the *next* position inside a vehicle footprint or its
           // approach zone, so a walker never steps into a stopped car's or
           // bus's body — and can walk out if a vehicle overshot into it.
+          // A stopped vehicle only blocks its footprint (3.55 m for a car),
+          // while a car brakes for a walker at 4.05 m: a walker that steps
+          // into the 0.5 m dead band between them freezes the car, which
+          // freezes the walker. Sidestep instead: try a lateral dodge
+          // (p.dodge, relative to p.off) that clears the vehicle, then
+          // drift back to the pavement once the way is clear.
           const sNew = p.s + p.dir * eff * dt;
           const segN = posAt(p.path, sNew, p.seg, _P);
-          const cx = _P.x + p.path.segDY[segN] * p.off;
-          const cy = _P.y - p.path.segDX[segN] * p.off;
-          if (insideAnyBuilding(cx, cy) || personBlockedByVehicle(cx, cy)) eff = 0;
+          const dxN = p.path.segDX[segN], dyN = p.path.segDY[segN];
+          const tryOff = (dodge) => {
+            const cx = _P.x + dyN * (p.off + dodge);
+            const cy = _P.y - dxN * (p.off + dodge);
+            return !insideAnyBuilding(cx, cy) && !personBlockedByVehicle(cx, cy);
+          };
+          const cur = p.dodge || 0;
+          const decayed = cur - Math.sign(cur) * Math.min(Math.abs(cur), 3 * dt);
+          let chosen = null;
+          if (tryOff(decayed)) chosen = decayed;
+          else for (const d of [1.6, -1.6, 2.4, -2.4, 3.2, -3.2]) {
+            if (tryOff(d)) { chosen = d; break; }
+          }
+          if (chosen == null) {
+            // No lateral escape: the walker is sandwiched between a vehicle
+            // and a building, or between two vehicles. Freezing here holds
+            // the car (and everyone queued behind the walker) forever, so
+            // walk back the way we came instead — the path behind is by
+            // construction walkable, and retreating leaves the car's
+            // braking band. The end-of-path turn then sends us out again.
+            p._hold = 'retreat';
+            p.dir = -p.dir;
+            p.dodge = 0;
+            p.retreatT = 1.2;
+            eff = p.speed;
+          } else p.dodge = chosen;
         }
         p.s += p.dir * eff * dt;
         if (p.s >= p.path.len - 0.3 || p.s <= 0.3) {
@@ -2688,7 +2747,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
             if (gap >= 0 && gap <= 1.5) {
               const seg = posAt(p.path, p.s, p.seg, _P);
               const dx = p.path.segDX[seg], dy = p.path.segDY[seg];
-              const wx = _P.x + dy * p.off, wy = _P.y - dx * p.off;
+              const wx = _P.x + dy * (p.off + (p.dodge || 0)),
+                    wy = _P.y - dx * (p.off + (p.dodge || 0));
               const tdx = e[0] - wx, tdy = e[1] - wy; // scene-coords vector
               const dist = Math.hypot(tdx, tdy);
               if (dist > 1e-6 && dist <= ENTER_ASSIGN_R + 1.5) {
@@ -2709,7 +2769,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       p.seg = seg;
       const dx = p.path.segDX[seg], dy = p.path.segDY[seg];
       // fixed side of the street: the offset uses the segment direction only
-      const rx = dy * p.off, ry = -dx * p.off;
+      // (plus p.dodge, the temporary sidestep around a stopped vehicle)
+      const rx = dy * (p.off + (p.dodge || 0)), ry = -dx * (p.off + (p.dodge || 0));
       const yaw = Math.atan2(dx * p.dir, -dy * p.dir);
       let px = _P.x + rx, py = p.y, pz = -(_P.y + ry);
       let scale = 1, yawD = yaw;
@@ -3981,16 +4042,23 @@ export function createTraffic(THREE, scene, data, opts = {}) {
             holdJ = j; holdS = hj; holdD = dj;
           }
         }
+        b._lim = 'profile'; b._holdD = holdD; b._holdJ = holdJ;
         if (holdJ >= 0 && holdD <= STOP_BRAKE_D) {
+          const before = vT;
           vT = Math.min(vT, holdD > 0
             ? Math.sqrt(2 * STOP_BRAKE_A * holdD) : 0);
+          if (vT < before - 1e-9) b._lim = 'hold';
         }
         // give way: follow the leader, brake for cars / pedestrians /
         // other buses ahead in the lane (never into a stop hold)
         if (b.lastPose && (b.lastPose.x || b.lastPose.y)) {
+          const before = vT;
           vT = busFollowLimit(b, vT);
+          if (vT < before - 1e-9) b._lim = 'follow';
+          const before2 = vT;
           vT = busObstacleLimit(b, r.path.segDX[li] * b.dir,
             r.path.segDY[li] * b.dir, vT, i);
+          if (vT < before2 - 1e-9) b._lim = 'obstacle';
         }
         const dv = vT - b.v;
         const acc = dv < 0 ? 4.5 : 1.4; // m/s^2 brake / accel
@@ -5354,6 +5422,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         const b = buses[i];
         grab(b.mesh, b.mi, 'bus', i, {
           dir: b.dir, s: b.s, mode: b.route.mode, route: b.route.ref,
+          v: +(b.swing ? BUS_TURN_V : b.v).toFixed(2),
           dwell: +b.dwell.toFixed(2), holding: b.dwell > 0 && b.stopIdx != null,
           stopIdx: b.stopIdx,
           loopS: b.route.loopS >= 0 ? +b.route.loopS.toFixed(1) : null,
@@ -5361,6 +5430,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           loopRun: b.loopRun ? +b.loopRun.s.toFixed(1) : null,
           swing: b.swing ? b.swing.phi : null,
           settle: b.settle ? b.settle.traveled : null,
+          lim: b._lim || null, holdD: b._holdD != null ? +b._holdD.toFixed(2) : null,
+          holdJ: b._holdJ != null ? b._holdJ : null,
         });
         // articulated rear section: its own rendered heading (trailer yaw)
         if (b.rearMesh) {
@@ -5374,6 +5445,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         grab(carModels[c.style].paintMesh, c.slot, 'car', i, {
           dir: c.dir, s: c.s, turn: !!c.turn, di: c.di,
           parked: !!c.parked, w: driv[c.di] ? driv[c.di].w : 0,
+          lane: c.lane,
           v: c.turn ? c.turn.v : c.v,
         });
       }
@@ -5389,6 +5461,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         out.push({
           i, x: _PP.x, z: -_PP.y,
           s: +p.s.toFixed(2), off: +p.off.toFixed(2),
+          dodge: +(p.dodge || 0).toFixed(2), errand: p.errand != null,
+          hold: p._hold || null,
           wait: !!p.wait, riding: !!p.riding,
           board: p.board ? p.board.phase : null,
           alight: p.alight ? p.alight.phase : null,
