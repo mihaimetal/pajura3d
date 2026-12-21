@@ -874,7 +874,13 @@ function buildPersonLegs(THREE) {
     limbTag(shoe, THREE, [sx * 0.095, 0.92, 0], swing, 1, 0, 0, knee);
     parts.push(upper, lower, shoe);
   }
-  const hips = partBox(THREE, 0.30, 0.14, 0.20, 0, 0.95, 0, '#ffffff');
+  // squashed cylinder, like the torso, not a box: a sharp-cornered box
+  // overlapping the torso's elliptical bottom pokes its corners out through
+  // the torso sides as two dark tabs at the waist
+  const hips = new THREE.CylinderGeometry(0.15, 0.165, 0.18, 8);
+  hips.scale(1, 1, 0.68);
+  hips.translate(0, 0.94, 0);
+  paintGeom(hips, THREE, '#ffffff');
   limbTag(hips, THREE, [0, 0.92, 0], 0);
   parts.push(hips);
   return mergeParts(parts);
