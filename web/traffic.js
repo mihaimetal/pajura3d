@@ -2378,6 +2378,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     mesh.frustumCulled = false;
     mesh.castShadow = true;
+    // Walk-cycle depth material: without it the shadow pass uses the
+    // default depth material, which ignores the shader walk cycle and
+    // aScale, so every person casts a static full-size (adult) shadow.
+    mesh.customDepthMaterial = pers.depthMaterial;
     group.add(mesh);
     return mesh;
   };

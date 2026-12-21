@@ -320,6 +320,7 @@ const headMesh = new THREE.InstancedMesh(P.head.geometry, P.head.material, N);
 const bagMesh = new THREE.InstancedMesh(P.bag.geometry, P.bag.material, Math.max(1, bagCount));
 for (const m of [bodyMesh, headMesh, bagMesh]) {
   m.castShadow = true;
+  m.customDepthMaterial = P.depthMaterial;
   m.frustumCulled = false;   // instances move every frame
   scene.add(m);
 }

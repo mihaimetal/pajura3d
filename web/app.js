@@ -509,6 +509,20 @@ function setupThree() {
     // diagonal bands on the wall. DoubleSide makes the pre-pass write the
     // wall's own depth/normals from both faces.
     ssaoPass.normalMaterial.side = THREE.DoubleSide;
+    // People are scaled/animated in the vertex shader via per-instance
+    // aScale (children 0.68, adults 0.90-1.13). The SSAO pre-pass renders
+    // with scene.overrideMaterial, so it bypasses personMat's walk
+    // injection and saw every person at unscaled (adult) size, producing
+    // an adult-sized SSAO ghost outline / black rays around children.
+    // Apply the scale here (gated on aScale, which is unbound/0 on all
+    // non-person geometry, so other objects are untouched). Swing/bob
+    // are intentionally not reproduced: scale is what sizes the ghost.
+    ssaoPass.normalMaterial.onBeforeCompile = (shader) => {
+      shader.vertexShader = 'attribute float aScale;\n' +
+        shader.vertexShader.replace('#include <begin_vertex>',
+          '#include <begin_vertex>\nif (aScale > 0.01) transformed *= aScale;');
+    };
+    ssaoPass.normalMaterial.customProgramCacheKey = () => 'paj-ssao-person-scale-v1';
     composer.addPass(ssaoPass);
     composer.addPass(new OutputPass());
   }
