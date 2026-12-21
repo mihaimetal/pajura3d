@@ -889,6 +889,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     }
     c.style = style;
     c.slot = styleNext[style]++;
+    c.wr = models.car(style).dims.wr; // wheel radius, for aSpin integration
   }
   for (const o of lotSpots) {
     o.style = CAR_BASE_STYLES[(rng() * CAR_BASE_STYLES.length) | 0];
@@ -932,6 +933,13 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       const mod = models.car(s);
       const paintMesh = mkMesh(mod.paint, mod.material, n, 'traffic-cars-' + s, true);
       const trimMesh = mkMesh(mod.trim, mod.material, n, 'traffic-car-trims-' + s, true);
+      // wheels: separate geometry + spinning material, same instance
+      // matrices as the body; per-instance aSpin (rad) is written by
+      // writeCarMatrix from the integrated ground-speed angle
+      const wheelMesh = mkMesh(mod.wheels, mod.wheelMaterial, n, 'traffic-car-wheels-' + s, true);
+      const aSpin = new THREE.InstancedBufferAttribute(new Float32Array(Math.max(n, 1)), 1);
+      aSpin.setUsage(THREE.DynamicDrawUsage);
+      wheelMesh.geometry.setAttribute('aSpin', aSpin);
       // instance colour on the paint mesh only: taxis take the model's
       // default livery, everything else the Bucharest-ish models.colors mix
       for (let i = 0; i < nCars; i++) {
@@ -952,7 +960,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         'traffic-car-taillights-' + s, false);
       headMesh.visible = night;
       tailMesh.visible = night;
-      carModels[s] = { mod, paintMesh, trimMesh, headMesh, tailMesh };
+      carModels[s] = { mod, paintMesh, trimMesh, wheelMesh, headMesh, tailMesh };
     }
   }
 
@@ -1053,6 +1061,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     const cm = carModels[c.style];
     cm.paintMesh.setMatrixAt(c.slot, _m);
     cm.trimMesh.setMatrixAt(c.slot, _m);
+    if (cm.wheelMesh) {
+      cm.wheelMesh.setMatrixAt(c.slot, _m);
+      cm.wheelMesh.geometry.getAttribute('aSpin').setX(c.slot, c.spin || 0);
+    }
     if (c.lightSlot >= 0) {
       cm.headMesh.setMatrixAt(c.lightSlot, _m);
       cm.tailMesh.setMatrixAt(c.lightSlot, _m);
@@ -1074,6 +1086,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     if (!cm) continue;
     cm.paintMesh.instanceMatrix.needsUpdate = true;
     cm.trimMesh.instanceMatrix.needsUpdate = true;
+    cm.wheelMesh.instanceMatrix.needsUpdate = true;
   }
 
   // car reaches a road endpoint: leave a smooth turn onto a connected road
@@ -1832,6 +1845,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           }
         }
       }
+      // wheels roll with the ground: integrate ground speed / radius.
+      // Mid-turn the turn path advances at t.v (c.v is still the old
+      // road speed); a finished turn leaves c.turn null, c.v = t.v.
+      c.spin = (c.spin || 0) + (c.turn ? c.turn.v : c.v) * dt / c.wr;
       writeCarMatrix(i, c, dt);
     }
     for (const s of models.carStyles) {
@@ -1839,6 +1856,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       if (!cm) continue;
       cm.paintMesh.instanceMatrix.needsUpdate = true;
       cm.trimMesh.instanceMatrix.needsUpdate = true;
+      if (cm.wheelMesh) {
+        cm.wheelMesh.instanceMatrix.needsUpdate = true;
+        cm.wheelMesh.geometry.getAttribute('aSpin').needsUpdate = true;
+      }
       cm.headMesh.instanceMatrix.needsUpdate = true;
       cm.tailMesh.instanceMatrix.needsUpdate = true;
     }
@@ -3196,6 +3217,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
             : models.colors.trolleyStripes[(rng() * models.colors.trolleyStripes.length) | 0],
           // articulated rear section: trailer state (heading + axle position)
           tr: { init: false, th: 0, ax: 0, ay: 0 },
+          spinF: 0, spinR: 0, prevRc: null, // wheel spin angles (rad), aSpin
         });
       }
     }
@@ -3252,7 +3274,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   // crossing the plane are clipped (Sutherland-Hodgman) and re-fanned.
   const BUS_SPLIT_Z = -2.0;
   function splitGeomZ(geom, zCut) {
-    const names = ['position', 'normal', 'uv', 'color', 'aSlide']
+    const names = ['position', 'normal', 'uv', 'color', 'aSlide', 'aWheel']
       .filter((nm) => geom.attributes[nm]);
     const acc = [names.map(() => []), names.map(() => [])]; // [front, rear]
     const pa = geom.attributes.position.array;
@@ -3323,6 +3345,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   const trolSplit = {
     paint: splitGeomZ(trolMod.paint, BUS_SPLIT_Z),
     trim: splitGeomZ(trolMod.trim, BUS_SPLIT_Z),
+    wheels: splitGeomZ(trolMod.wheels, BUS_SPLIT_Z),
     stripe: splitGeomZ(trolMod.stripe, BUS_SPLIT_Z),
     doors: splitGeomZ(trolMod.doors, BUS_SPLIT_Z),
     glass: splitGeomZ(trolMod.glass, BUS_SPLIT_Z),
@@ -3331,6 +3354,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   const tramSplit = {
     paint: splitGeomZ(tramMod.paint, BUS_SPLIT_Z),
     trim: splitGeomZ(tramMod.trim, BUS_SPLIT_Z),
+    wheels: splitGeomZ(tramMod.wheels, BUS_SPLIT_Z),
     stripe: splitGeomZ(tramMod.stripe, BUS_SPLIT_Z),
     doors: splitGeomZ(tramMod.doors, BUS_SPLIT_Z),
     glass: splitGeomZ(tramMod.glass, BUS_SPLIT_Z),
@@ -3406,6 +3430,25 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     nTram, 'traffic-trams-doors');
   const tramDoorR = mkDoorMesh(tramSplit.doors.rear, tramMod.doorMaterial,
     nTram, 'traffic-trams-doors-rear');
+  // wheels: front axles ride the front matrix, trailer axle the rear
+  // matrix; per-instance aSpin written by updateBuses (like aOpen above)
+  const mkWheelMesh = (geom, mat, count, name) => {
+    const mesh = mkBusMesh(geom, mat, count, name, true);
+    const aSpin = new THREE.InstancedBufferAttribute(
+      new Float32Array(Math.max(count, 1)), 1);
+    aSpin.setUsage(THREE.DynamicDrawUsage);
+    geom.setAttribute('aSpin', aSpin);
+    return mesh;
+  };
+  const trolWheelF = mkWheelMesh(trolSplit.wheels.front, trolMod.wheelMaterial,
+    nTrol, 'traffic-trolleybus-wheels');
+  const trolWheelR = mkWheelMesh(trolSplit.wheels.rear, trolMod.wheelMaterial,
+    nTrol, 'traffic-trolleybus-wheels-rear');
+  const tramWheelF = mkWheelMesh(tramSplit.wheels.front, tramMod.wheelMaterial,
+    nTram, 'traffic-tram-wheels');
+  const tramWheelR = mkWheelMesh(tramSplit.wheels.rear, tramMod.wheelMaterial,
+    nTram, 'traffic-tram-wheels-rear');
+  const wheelMeshes = [trolWheelF, trolWheelR, tramWheelF, tramWheelR];
   const doorMeshes = [trolDoorF, trolDoorR, tramDoorF, tramDoorR]
     .filter(Boolean);
   // doorMat is transparent (see-through leaves): draw after the opaque
@@ -3427,6 +3470,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         // white body + per-instance yellow / red stripe
         b.mesh = tramPaint; b.trimMesh = tramTrim;
         b.stripeMesh = tramStripe; b.mi = mi++;
+        b.wheelMesh = tramWheelF; b.wheelMeshR = tramWheelR;
         b.rearMesh = tramPaintR; b.rearTrimMesh = tramTrimR;
         b.rearStripeMesh = tramStripeR;
         b.doorMesh = tramDoorF; b.doorMeshR = tramDoorR;
@@ -3440,6 +3484,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         // already white, so no per-instance tint here
         b.mesh = trolPaint; b.trimMesh = trolTrim;
         b.stripeMesh = trolStripe; b.mi = ti++;
+        b.wheelMesh = trolWheelF; b.wheelMeshR = trolWheelR;
         b.rearMesh = trolPaintR; b.rearTrimMesh = trolTrimR;
         b.rearStripeMesh = trolStripeR;
         b.doorMesh = trolDoorF; b.doorMeshR = trolDoorR;
@@ -4103,6 +4148,21 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       const rcx = tr.ax + TR_AXLE * Math.sin(tr.th);
       const rcy = tr.ay - TR_AXLE * Math.cos(tr.th);
 
+      // wheels roll with the ground (r = 0.50 m): front axles from the
+      // front speed along the heading (vF; BUS_TURN_V on the swing arc),
+      // trailer axle from the rear centre's actual forward displacement
+      // projected onto the rear heading (the tail cuts corners, so its
+      // ground speed differs from vF on turns). Frozen at a standstill.
+      if (dt > 0) {
+        b.spinF = (b.spinF || 0) + vF * dt / 0.50;
+        if (b.prevRc) {
+          const vR = ((rcx - b.prevRc.x) * Math.sin(tr.th) +
+                      (rcy - b.prevRc.y) * (-Math.cos(tr.th))) / dt;
+          b.spinR = (b.spinR || 0) + Math.max(0, vR) * dt / 0.50;
+        }
+        b.prevRc = { x: rcx, y: rcy };
+      }
+
       // 22c: door world positions — RIGHT side only (local x = -1.25,
       // facing +Z the right hand is -X). One front-section door (local z
       // 0.35, front pose) and one rear-section door (local z -4.80, rear
@@ -4135,6 +4195,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       _m.setPosition(fpx, fY, -fpy);
       b.mesh.setMatrixAt(b.mi, _m);
       b.trimMesh.setMatrixAt(b.mi, _m);
+      if (b.wheelMesh) {
+        b.wheelMesh.setMatrixAt(b.mi, _m);
+        b.wheelMesh.geometry.getAttribute('aSpin').setX(b.mi, b.spinF || 0);
+      }
       if (b.glassMesh) b.glassMesh.setMatrixAt(b.mi, _m);
       if (b.intMesh) b.intMesh.setMatrixAt(b.mi, _m);
       // 24: front doors ride the front-section matrix; the slide itself is
@@ -4151,6 +4215,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       _m2.setPosition(rcx, fY, -rcy);
       if (b.rearMesh) b.rearMesh.setMatrixAt(b.mi, _m2);
       if (b.rearTrimMesh) b.rearTrimMesh.setMatrixAt(b.mi, _m2);
+      if (b.wheelMeshR) {
+        b.wheelMeshR.setMatrixAt(b.mi, _m2);
+        b.wheelMeshR.geometry.getAttribute('aSpin').setX(b.mi, b.spinR || 0);
+      }
       if (b.glassMeshR) b.glassMeshR.setMatrixAt(b.mi, _m2);
       if (b.intMeshR) b.intMeshR.setMatrixAt(b.mi, _m2);
       if (b.rearStripeMesh) b.rearStripeMesh.setMatrixAt(b.mi, _m2);
@@ -4188,6 +4256,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     }
     if (busHeadMesh) busHeadMesh.instanceMatrix.needsUpdate = true;
     if (busTailMesh) busTailMesh.instanceMatrix.needsUpdate = true;
+    for (const wm of wheelMeshes) {
+      wm.instanceMatrix.needsUpdate = true;
+      wm.geometry.getAttribute('aSpin').needsUpdate = true;
+    }
     if (beamMesh) beamMesh.instanceMatrix.needsUpdate = true;
     for (const dm of doorMeshes) {
       dm.instanceMatrix.needsUpdate = true;
@@ -5181,6 +5253,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     _m.setPosition(o.x, oy, -o.y);
     cm.paintMesh.setMatrixAt(o.slot, _m);
     cm.trimMesh.setMatrixAt(o.slot, _m);
+    if (cm.wheelMesh) cm.wheelMesh.setMatrixAt(o.slot, _m); // parked: aSpin stays 0
     _col.set(models.colors.cars[(rng() * models.colors.cars.length) | 0]);
     cm.paintMesh.setColorAt(o.slot, _col);
   }
@@ -5189,6 +5262,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     if (!cm) continue;
     cm.paintMesh.instanceMatrix.needsUpdate = true;
     cm.trimMesh.instanceMatrix.needsUpdate = true;
+    if (cm.wheelMesh) cm.wheelMesh.instanceMatrix.needsUpdate = true;
     if (cm.paintMesh.instanceColor) cm.paintMesh.instanceColor.needsUpdate = true;
   }
 
@@ -5479,11 +5553,16 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         stopName = r.stopInfo[b.stopIdx].name || '';
       }
       // first stopInfo entry strictly ahead of b.s in direction b.dir
-      // (never assume b.dir stays +1 — loop routes flip it)
+      // (never assume b.dir stays +1 — loop routes flip it). The 1 m
+      // margin is load-bearing: a hold point clamps 0.5 m short of an
+      // end-of-route stop (STOP_HOLD_OFF past the stop, clamped into
+      // the path), so the bus sits 0..0.5 m behind the stop it is
+      // serving at departure — with ahead > 0 that stop would still
+      // count as "next" (and be announced as such).
       let next = null, nextAhead = Infinity;
       for (let j = 0; j < r.stops.length; j++) {
         const ahead = (r.stops[j] - b.s) * b.dir;
-        if (ahead <= 0) continue;
+        if (ahead <= 1) continue;
         if (ahead < nextAhead) { nextAhead = ahead; next = r.stopInfo[j] || null; }
       }
       return {

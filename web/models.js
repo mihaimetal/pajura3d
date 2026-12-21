@@ -9,9 +9,15 @@
 //   // 1. One InstancedMesh pair per model, SHARING the same instanceMatrix:
 //   //    - `paint` -> geometry tinted per instance (white vertex colors; the
 //   //                colour comes from setColorAt(i, col));
-//   //    - `trim`  -> fixed-colour parts (glass, tyres, lights, bumpers, …),
+//   // - `trim`  -> fixed-colour parts (glass, lights, bumpers, …),
 //   //                used WITHOUT setColorAt.
-//   //    Both share one material (vertexColors). Only the paint mesh gets
+//   // - `wheels` -> separate geometry (tyre + rim + hub, per-vertex aWheel
+//   //                pivot) rendered with `v.wheelMaterial`, SAME instance
+//   //                matrices as the body, but rotated in the shader by the
+//   //                per-instance `aSpin` attribute (rad; integrate
+//   //                speed / wheel radius per frame). Wheels must NOT be
+//   //                merged into `trim` — they cannot spin that way.
+//   // Both share one material (vertexColors). Only the paint mesh gets
 //   //    instanceColor. Note: instanceColor multiplies every vertex colour of
 //   //    the mesh, so dark trim baked into `paint` would get tinted too —
 //   //    that is why fixed-colour parts live in `trim`.
@@ -82,8 +88,9 @@ const SHIRT_COLORS = [
   '#00838f', '#9e9d24', '#3949ab', '#00695c',
 ];
 
+// Light / white skin tones only (Bucharest pedestrians).
 const SKIN_COLORS = [
-  '#f2c9a8', '#e0ac8b', '#c68863', '#a06a48', '#8d5524', '#f7d7bb', '#6e4a2f',
+  '#f7d7bb', '#f2c9a8', '#eec39f', '#e8b48f', '#f9e2cc', '#f0c3a0', '#eecbb0',
 ];
 
 const BAG_COLORS = ['#3a2f28', '#7a1f1f', '#1f3a5c', '#4a4438', '#20242a'];
@@ -334,7 +341,25 @@ function barBetween(THREE, x, y0, z0, y1, z1, w, color) {
   return g;
 }
 
-// One wheel: tyre + (hi only) rim disc and hub. Axle along X.
+// Tag a geometry with its wheel centre (per-vertex aWheel): the wheel
+// material rotates vertices around the X axis through this pivot by the
+// per-instance aSpin angle, so wheels spin while the body stays rigid.
+function tagWheel(g, THREE, x, y, z) {
+  const n = g.attributes.position.count;
+  const a = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    a[i * 3] = x; a[i * 3 + 1] = y; a[i * 3 + 2] = z;
+  }
+  g.setAttribute('aWheel', new THREE.BufferAttribute(a, 3));
+  return g;
+}
+
+// One wheel: tyre + (hi only) rim disc and hub. Axle along X. Wheels live
+// in their own geometry (v.wheels, v.wheelMaterial), NOT in `trim`: a
+// merged trim part shares the body's instance matrix and cannot rotate
+// on its own. All four wheels of a vehicle share one instance (one
+// aSpin value); transit rear-axle wheels are split at the bellows joint
+// like the other parts and ride the trailer matrix.
 function wheelParts(THREE, x, y, z, R, WW, hi) {
   const parts = [partCylinder(THREE, R, WW, hi ? 12 : 7, x, y, z, '#141519')];
   if (hi) {
@@ -344,7 +369,7 @@ function wheelParts(THREE, x, y, z, R, WW, hi) {
     parts.push(partCylinder(THREE, R * 0.16, WW * 0.62, 6,
       x + out * WW * 0.30, y, z, '#5a5f64'));
   }
-  return parts;
+  return parts.map((p) => tagWheel(p, THREE, x, y, z));
 }
 
 // ------------------------------------------------------------------ cars
@@ -378,7 +403,7 @@ function buildCar(THREE, style, lod) {
   const belt = S.belt, roof = S.roof;
   const gw = S.gwid || (W - 0.16); // greenhouse (glass) width
   const bev = lod ? 0.03 : 0.05;
-  const paint = [], trim = [];
+  const paint = [], trim = [], wheels = [];
 
   // hull + greenhouse glass + roof panel (hull is white — tinted per instance)
   paint.push(paintGeom(loftHull(THREE, carHullSections(S, lod), lod ? 1 : 3),
@@ -426,12 +451,12 @@ function buildCar(THREE, style, lod) {
     }
   }
 
-  // wheels
+  // wheels: separate geometry (see wheelParts) so they can spin
   const wzF = hz - 0.85, wzR = -(hz - 0.90);
   const wx = W / 2 - S.ww * 0.5 + 0.015;
   for (const sx of [1, -1]) {
-    trim.push(...wheelParts(THREE, sx * wx, S.wr, wzF, S.wr, S.ww, !lod));
-    trim.push(...wheelParts(THREE, sx * wx, S.wr, wzR, S.wr, S.ww, !lod));
+    wheels.push(...wheelParts(THREE, sx * wx, S.wr, wzF, S.wr, S.ww, !lod));
+    wheels.push(...wheelParts(THREE, sx * wx, S.wr, wzR, S.wr, S.ww, !lod));
   }
 
   // night-light anchors (share the car's instance matrices)
@@ -449,10 +474,12 @@ function buildCar(THREE, style, lod) {
     kind: 'car', style,
     paint: mergeParts(paint),
     trim: mergeParts(trim),
+    wheels: mergeParts(wheels),
     lodPaint: lodV ? lodV.paint : null,
     lodTrim: lodV ? lodV.trim : null,
+    lodWheels: lodV ? lodV.wheels : null,
     head, tail,
-    dims: { len: L, wid: W, hei: roof },
+    dims: { len: L, wid: W, hei: roof, wr: S.wr },
     defaultColor: S.color || null,
   };
 }
@@ -468,7 +495,7 @@ function buildTransit(THREE, kind, lod) {
   // troleibuz: Bucharest green body (+ white stripe); bus/tram: white body,
   // stripe tinted per instance by traffic.js
   const bodyCol = trol ? '#2e7d4f' : '#ffffff';
-  const paint = [], trim = [], glass = [], interior = [];
+  const paint = [], trim = [], glass = [], interior = [], wheels = [];
   const GLASS_COL = '#b9d6e2'; // pale tint; the glass material adds transparency
 
   // door openings: the window band and livery stripe are cut into segments
@@ -535,10 +562,17 @@ function buildTransit(THREE, kind, lod) {
     // interior: floor, ceiling, transverse seat rows (skip door zones)
     interior.push(partBox(THREE, W - 0.24, 0.08, len - 0.10, 0, 0.88, cz, '#c8cdd2'));
     interior.push(partBox(THREE, W - 0.24, 0.06, len - 0.10, 0, 2.68, cz, '#e8eaec'));
+    // Side benches, not a full-width bench: one 0.52 m block per side
+    // (x 0.61..1.13, flush with the floor edge) leaves a 1.22 m clear
+    // aisle between the inner faces — the avatar's shoulder span is
+    // 0.57 m, so the aisle fits him with 0.65 m to spare. Backrests
+    // face forward (+Z), as before, just split the same way.
     for (let z = z0 + 0.95; z <= z1 - 0.95; z += 1.35) {
       if (doorZ.some((dz) => Math.abs(z - dz) < 0.85)) continue;
-      interior.push(partBox(THREE, W - 0.5, 0.18, 0.42, 0, 1.15, z, '#46689a'));    // cushion
-      interior.push(partBox(THREE, W - 0.5, 0.70, 0.12, 0, 1.75, z - 0.30, '#3c5f8c')); // backrest (top into the glass band)
+      for (const sx of [1, -1]) {
+        interior.push(partBox(THREE, 0.52, 0.18, 0.42, sx * 0.87, 1.15, z, '#46689a'));    // cushion
+        interior.push(partBox(THREE, 0.52, 0.70, 0.12, sx * 0.87, 1.75, z - 0.30, '#3c5f8c')); // backrest
+      }
     }
   };
   section(-0.8, 9.0, true);
@@ -614,11 +648,13 @@ function buildTransit(THREE, kind, lod) {
     trim.push(partBox(THREE, 1.10, 0.16, 1.60, 0, 2.92, -5.50, '#b9bec3'));
   }
 
-  // wheels: front axle, drive axle, trailer axle
+  // wheels: front axle, drive axle, trailer axle — separate geometry
+  // (see wheelParts) so they can spin; traffic.js splits it at the
+  // bellows joint, so the trailer axle rides the rear matrix
   const axles = [7.30, 0.60, -5.90];
   for (const z of axles) {
     for (const sx of [1, -1]) {
-      trim.push(...wheelParts(THREE, sx * 1.06, 0.50, z, 0.50, 0.30, !lod));
+      wheels.push(...wheelParts(THREE, sx * 1.06, 0.50, z, 0.50, 0.30, !lod));
     }
   }
 
@@ -663,16 +699,18 @@ function buildTransit(THREE, kind, lod) {
     kind,
     paint: mergeParts(paint),
     trim: mergeParts(trim),
+    wheels: mergeParts(wheels),
     glass: mergeParts(glass),
     interior: mergeParts(interior),
     lodPaint: lodV ? lodV.paint : null,
     lodTrim: lodV ? lodV.trim : null,
+    lodWheels: lodV ? lodV.wheels : null,
     lodGlass: lodV ? lodV.glass : null,
     lodInterior: lodV ? lodV.interior : null,
     stripe,
     head, tail,
     doors: mergeParts(doors),
-    dims: { len: ART_LEN, wid: W, hei: 2.9 },
+    dims: { len: ART_LEN, wid: W, hei: 2.9, wr: 0.50 },
   };
 }
 
@@ -937,6 +975,32 @@ export function createModels(THREE) {
   const busMat = track(new THREE.MeshStandardMaterial({
     vertexColors: true, roughness: 0.5, metalness: 0.15, envMapIntensity: 0.7,
   }));
+  // wheel material: clone of the body material + spin injection. Per-vertex
+  // aWheel (wheel centre, baked by wheelParts) + per-INSTANCE aSpin (rad,
+  // driven by traffic.js from ground speed / wheel radius): rotate around
+  // the X (axle) axis through the centre. Positive aSpin = rolling forward
+  // along +Z. Same pattern as the door slide / person walk injection.
+  const makeWheelMaterial = (base) => {
+    const m = track(base.clone());
+    m.onBeforeCompile = (shader) => {
+      shader.vertexShader = 'attribute vec3 aWheel;\nattribute float aSpin;\n' +
+        shader.vertexShader
+          .replace('#include <beginnormal_vertex>',
+            'vec3 objectNormal = vec3( normal );\n' +
+            'float wcN = cos(aSpin), wsN = sin(aSpin);\n' +
+            'objectNormal = vec3(objectNormal.x, wcN * objectNormal.y - wsN * objectNormal.z, wsN * objectNormal.y + wcN * objectNormal.z);\n' +
+            '#ifdef USE_TANGENT\nvec3 objectTangent = vec3( tangent.xyz );\n#endif')
+          .replace('#include <begin_vertex>',
+            '#include <begin_vertex>\n' +
+            'vec3 wp = transformed - aWheel;\n' +
+            'float wcP = cos(aSpin), wsP = sin(aSpin);\n' +
+            'transformed = vec3(wp.x, wcP * wp.y - wsP * wp.z, wsP * wp.y + wcP * wp.z) + aWheel;');
+    };
+    m.customProgramCacheKey = () => 'paj-wheels-v1';
+    return m;
+  };
+  const carWheelMat = makeWheelMaterial(carMat);
+  const busWheelMat = makeWheelMaterial(busMat);
   // bus doors: busMat look + slide-open injection. Per-vertex aSlide (leaf
   // direction, baked by buildTransit) + per-INSTANCE aOpen (0..1, driven by
   // traffic.js): each leaf slides along the body z by aSlide * aOpen * 0.68.
@@ -1031,6 +1095,7 @@ export function createModels(THREE) {
     if (!carCache.has(key)) {
       const v = buildCar(THREE, key, false);
       v.material = carMat;
+      v.wheelMaterial = carWheelMat;
       carCache.set(key, v);
     }
     return carCache.get(key);
@@ -1040,6 +1105,7 @@ export function createModels(THREE) {
     if (!transitCache.has(kind)) {
       const v = buildTransit(THREE, kind, false);
       v.material = busMat;
+      v.wheelMaterial = busWheelMat;
       v.doorMaterial = doorMat;
       v.glassMaterial = glassMat;
       v.interiorMaterial = interiorMat;

@@ -180,6 +180,16 @@ function addVehicle(group, x, z, v, tint, opts = {}) {
   trim.castShadow = true;
   group.add(trim);
 
+  // wheels: separate spinning material; aSpin = 0 in this static page
+  if (v.wheels && v.wheelMaterial) {
+    const wg = opts.lod && v.lodWheels ? v.lodWheels : v.wheels;
+    const wheels = new THREE.InstancedMesh(wg, v.wheelMaterial, 1);
+    wheels.setMatrixAt(0, IDENT);
+    wheels.geometry.setAttribute('aSpin', new THREE.InstancedBufferAttribute(new Float32Array([0]), 1));
+    wheels.castShadow = true;
+    group.add(wheels);
+  }
+
   if (v.glass && v.glassMaterial) {
     const glass = new THREE.InstancedMesh(v.glass, v.glassMaterial, 1);
     glass.setMatrixAt(0, IDENT);
