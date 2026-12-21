@@ -1682,20 +1682,30 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   function followCap(vObs, along, minGap, vT, a) {
     const brake = vObs + Math.sqrt(2 * a * Math.max(0, along - minGap));
     if (along >= minGap + 3) return Math.min(vT, brake);
-    const f = Math.max(0, Math.min(1, (along - (minGap - 2)) / 5));
+    // Too close (below minGap): match the leader's speed instead of forcing
+    // a hard stop — the gap is preserved, the queue keeps moving, and only
+    // a stopped leader (vObs ~ 0) brings the follower to a halt.
+    if (along < minGap) return Math.min(vT, vObs);
+    const f = Math.max(0, Math.min(1, (along - minGap) / 3));
     return Math.min(vT, brake, vObs * f + Math.sqrt(2 * a * Math.max(0, along - minGap)) * (1 - f));
   }
 
   // Cap vT so the car keeps FOLLOW_MARGIN behind the nearest vehicle ahead
   // on the same road and direction, and stops for parked cars sitting in
   // its lane (a parked car's lateral offset is lane*dir, like a moving one).
-  function carFollowLimit(c, vT) {
+  // relaxed (stuck escape): creep at 0.4 m/s toward a stopped leader /
+  // parked car, stopping at contact + 0.3 m — never through it.
+  function carFollowLimit(c, vT, relaxed) {
     const minGap = 2 * CAR_HALF + FOLLOW_MARGIN;
+    const contact = 2 * CAR_HALF + 0.3;
     for (const o of roadCars[c.di]) {
       if (o === c || o.parked) continue;
       if (o.dir !== c.dir) continue;
       const gap = (o.s - c.s) * c.dir;
-      if (gap > 0.5 && gap < 45) vT = followCap(o.turn ? o.turn.v : o.v, gap, minGap, vT, CAR_PROF_A);
+      if (gap > 0.5 && gap < 45) {
+        vT = followCap(o.turn ? o.turn.v : o.v, gap, minGap, vT, CAR_PROF_A);
+        if (relaxed && gap > contact) vT = Math.max(vT, 0.4);
+      }
     }
     for (const o of cars) {
       if (!o.parked || o.di !== c.di) continue;
@@ -1704,6 +1714,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       if (gap > 0.5 && gap < 40) {
         vT = Math.min(vT,
           Math.sqrt(2 * CAR_PROF_A * Math.max(0, gap - minGap)));
+        if (relaxed && gap > contact) vT = Math.max(vT, 0.4);
       }
     }
     return vT;
@@ -1713,14 +1724,19 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   // cars on crossing roads, buses, and pedestrians. Only obstacles whose
   // lateral offset from the car's line is within the vehicle's width
   // count, so traffic in the opposite lane does not brake the car.
-  function carObstacleLimit(c, hx, hy, vT, ci) {
+  // relaxed: the vehicle has been held at ~0 by obstacle caps for a while
+  // (mutual deadlock — e.g. a walker waiting for the car, the car waiting
+  // for the walker). Drop to contact-only clearance and ignore pedestrians,
+  // so the deadlock breaks; same-direction follow caps still apply.
+  function carObstacleLimit(c, hx, hy, vT, ci, relaxed) {
+    const clear = relaxed ? 0.3 : FOLLOW_MARGIN;
     for (let i = 0; i < nCars; i++) {
       const o = cars[i];
       if (o === c || o.parked || o._x == null) continue;
       if (o.di === c.di && o.dir === c.dir) continue; // follow limit handles it
       // priority by index breaks the mutual-brake deadlock: only the
       // higher-index car yields to a crossing / opposite car
-      if (i < ci) continue;
+      if (i < ci && !relaxed) continue;
       const rx = o._x - c._x, ry = o._y - c._y;
       const along = rx * hx + ry * hy;
       if (along < -3.5 || along > 35) continue;
@@ -1733,7 +1749,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         // clearance at its own speed along the car's heading
         const vObs = (o.turn ? o.turn.v : o.v) * dot;
         vT = Math.min(vT, Math.max(0, vObs + Math.sqrt(2 * CAR_PROF_A *
-          Math.max(0, along - 2 * CAR_HALF - FOLLOW_MARGIN))));
+          Math.max(0, along - 2 * CAR_HALF - clear))));
       }
     }
     for (const b of buses) {
@@ -1746,9 +1762,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       if (Math.abs(rx * hy - ry * hx) < (par ? 2.2 : BUS_HALF + 0.9)) {
         const vObs = (b.swing ? BUS_TURN_V : b.v) * (bhx * hx + bhy * hy);
         vT = Math.min(vT, Math.max(0, vObs + Math.sqrt(2 * CAR_PROF_A *
-          Math.max(0, along - BUS_HALF - CAR_HALF - FOLLOW_MARGIN))));
+          Math.max(0, along - BUS_HALF - CAR_HALF - clear))));
       }
     }
+    if (relaxed) return vT; // pedestrians dodge / retreat; do not hold for them
     for (const p of people) {
       // alighters are still flagged riding but are visible walking door->home;
       // only purely hidden riders (scale 0 aboard) are skipped
@@ -1860,8 +1877,14 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         if (c._x != null) {
           const hx = d.path.segDX[li] * c.dir, hy = d.path.segDY[li] * c.dir;
           const vFree = vT;
-          vT = carFollowLimit(c, vT);
-          vT = carObstacleLimit(c, hx, hy, vT, i);
+          // Stuck escape: held at ~0 by the obstacle caps for >4 s while
+          // free speed wants >1 m/s (mutual deadlock). Relax obstacle
+          // clearance on the next pass so the car moves again.
+          if (c.v < 0.2 && vFree > 1) c._holdT = (c._holdT || 0) + dt;
+          else c._holdT = 0;
+          const relaxed = (c._holdT || 0) > 4;
+          vT = carFollowLimit(c, vT, relaxed);
+          vT = carObstacleLimit(c, hx, hy, vT, i, relaxed);
           // follow / obstacle caps only: curvature & endpoint caps above are routine
           flagHornBrake(c, vT, vFree, c.v);
         }
@@ -1882,11 +1905,15 @@ export function createTraffic(THREE, scene, data, opts = {}) {
             logSpawnEvent('car-despawn', ex, ey);
             applyCarPortal(c, portal);
             logSpawnEvent('car-spawn', portal.x, portal.y);
-          } else if (junctionClear(c, flag, i)) {
+          } else if (junctionClear(c, flag, i) || (c._endT || 0) > 4) {
+            // stuck escape: held at the endpoint >4 s (entry point kept
+            // "occupied" by turning / creeping traffic) — turn anyway
+            c._endT = 0;
             startCarTurn(c, flag);
           } else {
             // give way at the junction: hold at the endpoint until the
             // entry point is clear, then turn (retry next frame)
+            c._endT = (c._endT || 0) + dt;
             c.s = flag === 1 ? d.path.len : 0;
             c.v = 0;
           }
@@ -2554,8 +2581,12 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         a.seeded = true;
         a.mixer.update(rng() * 1.0);
       }
+      // Waiters sway in place (p.s oscillates) but are not walking: play
+      // the clip very slowly so the legs shift weight instead of freezing
+      // mid-stride while the root translates.
       a.mixer.timeScale = p._moving
-        ? Math.min(1.7, Math.max(0.35, p._speed / a.baked)) : 0;
+        ? Math.min(1.7, Math.max(0.08, p._speed / a.baked))
+        : (p.wait ? 0.18 : 0);
       a.mixer.update(dt);
     }
   }
@@ -3980,19 +4011,23 @@ export function createTraffic(THREE, scene, data, opts = {}) {
 
   // Bus give-way: follow the leader on the same route/direction, brake
   // for cars and pedestrians ahead in the bus's lane, and for other buses.
-  function busFollowLimit(b, vT) {
+  function busFollowLimit(b, vT, relaxed) {
     const minGap = 2 * BUS_HALF + FOLLOW_MARGIN;
+    const contact = 2 * BUS_HALF + 0.3;
     for (const o of buses) {
       if (o === b || o.route !== b.route || o.dir !== b.dir) continue;
       const gap = (o.s - b.s) * b.dir;
       if (gap > 0.5 && gap < 55) {
         vT = followCap(o.dwell > 0 || o.swing ? 0 : o.v, gap, minGap, vT, BUS_PROF_A);
+        if (relaxed && gap > contact) vT = Math.max(vT, 0.4);
       }
     }
     return vT;
   }
 
-  function busObstacleLimit(b, hx, hy, vT, bi) {
+  // relaxed: held at ~0 by obstacle caps for a while (mutual deadlock);
+  // ignore pedestrians and use contact-only clearance for crossing buses
+  function busObstacleLimit(b, hx, hy, vT, bi, relaxed) {
     for (let i = 0; i < nCars; i++) {
       const o = cars[i];
       if (o._x == null || o.parked) continue;
@@ -4026,10 +4061,11 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         } else {
           const vObs = (o.swing ? BUS_TURN_V : o.v) * dot;
           vT = Math.min(vT, Math.max(0, vObs + Math.sqrt(2 * BUS_PROF_A *
-            Math.max(0, along - 2 * BUS_HALF - FOLLOW_MARGIN))));
+            Math.max(0, along - 2 * BUS_HALF - (relaxed ? 0.3 : FOLLOW_MARGIN)))));
         }
       }
     }
+    if (relaxed) return vT; // pedestrians dodge / retreat; do not hold for them
     for (const p of people) {
       if (p.riding && !p.alight) continue; // alighters walk door->home visibly
       personScenePos(p, _PP);
@@ -4167,11 +4203,15 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         // other buses ahead in the lane (never into a stop hold)
         if (b.lastPose && (b.lastPose.x || b.lastPose.y)) {
           const before = vT;
-          vT = busFollowLimit(b, vT);
+          // Stuck escape, as for cars: >4 s held at ~0 by caps while free
+          // speed wants >1 m/s -> relax obstacle clearance next pass.
+          if (b.v < 0.2 && before > 1) b._holdT = (b._holdT || 0) + dt;
+          else b._holdT = 0;
+          vT = busFollowLimit(b, vT, (b._holdT || 0) > 4);
           if (vT < before - 1e-9) b._lim = 'follow';
           const before2 = vT;
           vT = busObstacleLimit(b, r.path.segDX[li] * b.dir,
-            r.path.segDY[li] * b.dir, vT, i);
+            r.path.segDY[li] * b.dir, vT, i, (b._holdT || 0) > 4);
           if (vT < before2 - 1e-9) b._lim = 'obstacle';
           // follow / obstacle caps only: hold profile above is routine
           flagHornBrake(b, vT, before, b.v);
@@ -5584,6 +5624,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           dodge: +(p.dodge || 0).toFixed(2), errand: p.errand != null,
           hold: p._hold || null,
           wait: !!p.wait, riding: !!p.riding,
+          moving: !!p._moving, eff: +(p._eff || 0).toFixed(3),
           board: p.board ? p.board.phase : null,
           alight: p.alight ? p.alight.phase : null,
           enter: p.enter ? p.enter.phase : null,
