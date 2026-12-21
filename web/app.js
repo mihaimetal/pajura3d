@@ -501,6 +501,14 @@ function setupThree() {
     ssaoPass.kernelRadius = 1.6;
     ssaoPass.minDistance = 0.00002;
     ssaoPass.maxDistance = 0.0004;
+    // SSAOPass renders its normal/depth pre-pass with MeshNormalMaterial,
+    // which defaults to FrontSide. Facades, ground and roads are DoubleSide
+    // zero-thickness planes, so from inside a building (or below ground)
+    // the wall was culled in the pre-pass and the depth behind it — trees,
+    // fences, other buildings — leaked into SSAO as ghost outlines and
+    // diagonal bands on the wall. DoubleSide makes the pre-pass write the
+    // wall's own depth/normals from both faces.
+    ssaoPass.normalMaterial.side = THREE.DoubleSide;
     composer.addPass(ssaoPass);
     composer.addPass(new OutputPass());
   }
