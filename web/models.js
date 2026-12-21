@@ -592,13 +592,29 @@ function buildTransit(THREE, kind, lod) {
     trim.push(partBox(THREE, 0.30, 0.40, 0.08, sx * 0.95, 1.05, -8.99, '#b3271e'));
   }
 
-  // bellows (accordion joint)
-  trim.push(partBox(THREE, W - 0.30, 2.20, 1.20, 0, 1.65, -1.40, '#23262a'));
+  // bellows (accordion joint): hollow shell only — top, bottom and side
+  // panels, NEVER a solid core. A solid box here is a black wall across
+  // the cabin (it used to block the passage between the front and rear
+  // sections, despite the open inner ends above). The ribs are perimeter
+  // strips for the same reason: the accordion reads from outside, the
+  // aisle stays open through it.
+  trim.push(partBox(THREE, W - 0.30, 0.12, 1.20, 0, 2.70, -1.40, '#23262a')); // top
+  trim.push(partBox(THREE, W - 0.30, 0.12, 1.20, 0, 0.60, -1.40, '#23262a')); // bottom
+  for (const sx of [1, -1])
+    trim.push(partBox(THREE, 0.06, 2.20, 1.20, sx * (W / 2 - 0.18), 1.65, -1.40, '#23262a'));
   if (!lod) {
     for (let i = 0; i < 5; i++) {
-      trim.push(partBox(THREE, W - 0.14, 2.34, 0.07, 0, 1.65, -1.90 + i * 0.25, '#2e3238'));
+      const rz = -1.90 + i * 0.25;
+      trim.push(partBox(THREE, W - 0.14, 0.06, 0.07, 0, 2.71, rz, '#2e3238')); // top rib
+      trim.push(partBox(THREE, W - 0.14, 0.06, 0.07, 0, 0.59, rz, '#2e3238')); // bottom rib
+      for (const sx of [1, -1])
+        trim.push(partBox(THREE, 0.06, 2.34, 0.07, sx * (W / 2 - 0.18), 1.65, rz, '#2e3238'));
     }
   }
+  // floor + ceiling across the joint, bridging the gap between the two
+  // sections' interior floors (front ends at -0.85, rear starts at -2.05)
+  interior.push(partBox(THREE, W - 0.24, 0.08, 1.30, 0, 0.88, -1.45, '#c8cdd2'));
+  interior.push(partBox(THREE, W - 0.24, 0.06, 1.30, 0, 2.68, -1.45, '#e8eaec'));
   // underbelly
   trim.push(partBox(THREE, W - 0.30, 0.30, ART_LEN - 0.20, 0, 0.42, 0, '#191c20'));
 
