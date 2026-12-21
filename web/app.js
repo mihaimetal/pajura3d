@@ -16,6 +16,7 @@ import { buildBlockFacades, isBlockOfFlats } from './facades.js';
 import { createSurfaces } from './textures.js';
 import { createFlyCamera } from './flycam.js';
 import { createAudio } from './audio.js';
+import { createAnnouncer } from './tts.js';
 
 window.__pajBooted = true;
 
@@ -71,6 +72,7 @@ let trafficOn = true;        // vizibilitatea traficul (traffic.js pornește viz
 let walk = null;             // mod pieton: avatar third-person (walk.js), null până la construirea scenei
 let walkActive = false;      // mod pieton activ (camera fly e dezactivată între timp)
 const audio = createAudio(); // sunet procedural (audio.js) — contextul pornește la primul gest
+const announcer = createAnnouncer(); // anunțuri TTS la urcarea în troleibuz (tts.js)
 let shadowLastAt = 0;        // performance.now() al ultimei cereri de redesenare a mapei de umbre
 let boundaryMat = null;    // LineMaterial al conturului (rezoluția se ține de mărimea canvasului)
 let pickables = [];
@@ -1919,6 +1921,9 @@ function wireStaticUi() {
   // sunet procedural (audio.js): buton on/off + volumul; primul gest
   // pornește AudioContext-ul (politica de autoplay a browserului)
   audio.bindGestures();
+  announcer.bindGestures();
+  announcer.setEnabled(audio.enabled);
+  announcer.setVolume(audio.volume);
   const soundBtn = $('soundBtn');
   const soundVol = $('soundVol');
   if (soundBtn) {
@@ -1927,6 +1932,7 @@ function wireStaticUi() {
     soundBtn.addEventListener('click', () => {
       audio.unlock();
       audio.setEnabled(!audio.enabled);
+      announcer.setEnabled(audio.enabled); // anunțurile urmează butonul de sunet
       soundBtn.setAttribute('aria-pressed', String(audio.enabled));
       soundBtn.textContent = audio.enabled ? '🔊 Sunet' : '🔇 Sunet';
       if (soundVol) soundVol.disabled = !audio.enabled;
@@ -1935,7 +1941,7 @@ function wireStaticUi() {
   if (soundVol) {
     soundVol.value = String(Math.round(audio.volume * 100));
     soundVol.disabled = !audio.enabled;
-    soundVol.addEventListener('input', () => audio.setVolume(soundVol.value / 100));
+    soundVol.addEventListener('input', () => { audio.setVolume(soundVol.value / 100); announcer.setVolume(soundVol.value / 100); });
   }
 
   // comutator „Trafic” (mașini, pietoni, troleibuze/tramvai, fire, opreliște, zebra)
@@ -2100,6 +2106,7 @@ async function buildWorld() {
     roadYAt: (i) => roadYArr[i] || ROAD_BASE_Y,
     bounds: { minX: world.minX, maxX: world.maxX, minZ: world.minZ, maxZ: world.maxZ },
     traffic,
+    announcer,
   });
 
   setProgress(0.85, 'Se adaugă spațiile verzi…');
@@ -2175,6 +2182,7 @@ async function buildWorld() {
     get walk() { return walk; },
     get walkActive() { return walkActive; },
     get audio() { return audio; },
+    get announcer() { return announcer; },
     project(x, y, z) {
       const v = new THREE.Vector3(x, y, z).project(camera);
       return [+v.x.toFixed(3), +v.y.toFixed(3)];

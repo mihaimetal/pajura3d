@@ -105,6 +105,9 @@ export function createWalkMode(opts) {
   // optional: the traffic module (walk.js 22f rides trolleybuses). Every
   // ride feature is guarded on it — headless stepDebug() runs without one.
   const traffic = opts.traffic || null;
+  // optional: the TTS announcer (tts.js) — next-stop announcements on
+  // departure while riding. Guarded the same way as traffic.
+  const announcer = opts.announcer || null;
 
   // ---------------------------------------------------- ground: road network
   const allRoads = sceneData.roads || [];
@@ -771,6 +774,10 @@ export function createWalkMode(opts) {
     startAlighting();
   }
 
+  function stopAnnouncement() {
+    if (announcer && typeof announcer.cancel === 'function') announcer.cancel();
+  }
+
   function startBoarding() {
     if (ride || !boardHit || !traffic || !traffic.vehicleInfo) return;
     const v = boardHit.vehicle;
@@ -805,6 +812,7 @@ export function createWalkMode(opts) {
     if (insideAnyBuilding(tx, tz)) { tx = dx + nx * 2; tz = dz + nz * 2; }
     // the avatar becomes visible at the door and walks to the target
     x = dx; z = dz;
+    stopAnnouncement();
     y = groundY(x, z);
     root.visible = true;
     yaw = Math.atan2(tx - x, tz - z);
@@ -820,6 +828,7 @@ export function createWalkMode(opts) {
   // the vehicle died under us: board -> resume walking in place, ride ->
   // drop the avatar at the last known door position, alight -> keep walking
   function cancelRide() {
+    stopAnnouncement();
     const r = ride;
     ride = null;
     promptMode = null;
@@ -866,6 +875,10 @@ export function createWalkMode(opts) {
         ride = { phase: 'ride', vehicle: v, doorIdx: ride.doorIdx,
           tx: 0, tz: 0, lastDoor: [x, z], yawRef: info.yaw,
           lx: -0.30,
+          // departure detection: announce the next stop on the
+          // holding -> moving transition (see the ride phase below)
+          wasHolding: !!info.holding,
+          pendingAnnouncement: false,
           lz: Math.max(-CAB_LZ, Math.min(CAB_LZ, dl.lz)) };
         yaw = info.yaw; // face travel until the player turns
         orbitYaw = info.yaw + Math.PI; // camera behind him, orbiting
@@ -897,6 +910,26 @@ export function createWalkMode(opts) {
       // panel: route + next stop (updated only when the text changes)
       setPanelText('Traseu: ' + info.routeRef +
         ' · Următoarea stație: ' + info.nextStopName);
+      // departure: the bus just left a stop — announce the next one
+      // (tts.js picks a Romanian voice, falling back to English
+      // speaking the Romanian text). Fires once per departure: the
+      // holding flag only goes true->false at dwell end, and the
+      // panel text above keeps tracking nextStopName meanwhile.
+      // At a terminus the next stop is not known yet (the bus flips
+      // direction / drives the loop first), so defer via
+      // pendingAnnouncement until a next stop exists while moving.
+      const wasHolding = ride.wasHolding;
+      ride.wasHolding = !!info.holding;
+      if (info.holding) ride.pendingAnnouncement = false;
+      if (wasHolding && !info.holding && !info.nextStopName) {
+        ride.pendingAnnouncement = true;
+      }
+      if (!info.holding && info.nextStopName &&
+          announcer && typeof announcer.speakStop === 'function' &&
+          (wasHolding || ride.pendingAnnouncement)) {
+        ride.pendingAnnouncement = false;
+        announcer.speakStop(info.nextStopName);
+      }
       // "Coboară" at every stop where the bus holds (plus click-through
       // an open door, see alightableAt)
       if (info.holding) {
@@ -1133,6 +1166,7 @@ export function createWalkMode(opts) {
     if (!on && ride) {
       if (ride.vehicle) ride.vehicle.avatarHold = false;
       ride = null;
+      stopAnnouncement();
     }
     if (!on) { boardHit = null; promptMode = null; }
     if (canvas) canvas.style.cursor = '';
@@ -1241,6 +1275,8 @@ export function createWalkMode(opts) {
       doorOpen: info ? info.doorOpen : null, // 24: for probes/tests
       avatarHold: !!(ride.vehicle && ride.vehicle.avatarHold),
       avatarVisible: root.visible,
+      lastAnnouncement: (announcer && typeof announcer.debugState === 'function')
+        ? announcer.debugState().last : null,
       pos: { x, y, z },
     };
   }

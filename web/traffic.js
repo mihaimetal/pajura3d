@@ -4998,11 +4998,16 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         stopName = r.stopInfo[b.stopIdx].name || '';
       }
       // first stopInfo entry strictly ahead of b.s in direction b.dir
-      // (never assume b.dir stays +1 — loop routes flip it)
+      // (never assume b.dir stays +1 — loop routes flip it). The 1 m
+      // margin is load-bearing: a hold point clamps 0.5 m short of an
+      // end-of-route stop (STOP_HOLD_OFF past the stop, clamped into
+      // the path), so the bus sits 0..0.5 m behind the stop it is
+      // serving at departure — with ahead > 0 that stop would still
+      // count as "next" (and be announced as such).
       let next = null, nextAhead = Infinity;
       for (let j = 0; j < r.stops.length; j++) {
         const ahead = (r.stops[j] - b.s) * b.dir;
-        if (ahead <= 0) continue;
+        if (ahead <= 1) continue;
         if (ahead < nextAhead) { nextAhead = ahead; next = r.stopInfo[j] || null; }
       }
       return {
