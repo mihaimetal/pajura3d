@@ -17,14 +17,16 @@ concurrency:
   group: pages
   cancel-in-progress: false
 
+# Upload and deploy in SEPARATE jobs: deploy-pages looks the
+# "github-pages" artifact up by name in this run, and in a single job it
+# can run before the upload is finalized ("No artifacts named
+# github-pages were found"). A `needs:` boundary makes the artifact
+# complete before the deploy job starts.
 jobs:
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Stage web/ as the Pages artifact
         run: |
           cp -R web _site
@@ -33,8 +35,16 @@ jobs:
           touch _site/.nojekyll
           ls -la _site
       - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: _site
+
+  deploy:
+    needs: build
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
