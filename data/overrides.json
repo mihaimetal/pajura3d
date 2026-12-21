@@ -3,12 +3,14 @@
   "transitLoops": {
     "86": ["w23695025", "w472226192", "w451339936", "w451344352"]
   },
-  "extraAreas": [
+  "extraRoads": [
     {
-      "id": "local-pajurei-pavilion-parking",
-      "cat": "parking",
-      "note": "Parking forecourt in front of the retail pavilion (w45515151) on Strada Pajurei: no OSM polygon; the perpendicular bays are generated procedurally in web/traffic.js. Bottom edge follows the pavilion north facade, top edge follows the south pavement of Strada Pajurei.",
-      "ring": [[362.5, 254.2], [410.0, 262.0], [415.2, 262.2], [415.2, 272.6], [377.5, 268.1], [370.4, 267.1], [362.5, 266.2]]
+      "id": "local-pajurei-pavilion-access",
+      "kind": "service",
+      "w": 5,
+      "noPark": true,
+      "note": "Access road in front of the retail pavilion (w45515151) on Strada Pajurei: no OSM way. Runs south of the south pavement (~9.5 m off the Pajurei centreline), from the Pajurei/Dridu junction (357.7, 273.0) east along the facade, then south onto Strada Dridu at (415.5, 262.7). Driving only: no parked cars on it.",
+      "pts": [[357.7, 273.0], [370.7, 265.2], [377.9, 266.2], [414.1, 270.4], [415.5, 262.7]]
     }
   ]
 }

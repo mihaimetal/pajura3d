@@ -493,6 +493,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     driv.push({
       roadIdx: ri, kind: r.kind, id: String(r.id != null ? r.id : ri),
       w: Math.max(r.w || 4, 3), path, y: ribbonY[ri],
+      noPark: !!r.noPark, // hand-surveyed access roads: driving only
       lim: curvatureLimits(path, 0.5),
       links: [[], []], // per endpoint: connected roads
     });
@@ -720,12 +721,13 @@ export function createTraffic(THREE, scene, data, opts = {}) {
   let portalWSum = 0;
   for (const w of portalW) portalWSum += w;
 
-  // parked cars along residential streets
-  const nParkTarget = Math.min(110, Math.round(carTarget * 0.28));
+  // parked cars along residential streets (kept sparse: streets are for
+  // driving, not for parking)
+  const nParkTarget = Math.min(50, Math.round(carTarget * 0.12));
   let nParked = 0;
   for (let di = 0; di < nDriv && nParked < nParkTarget; di++) {
     const d = driv[di];
-    if (!PARKABLE.has(d.kind)) continue;
+    if (!PARKABLE.has(d.kind) || d.noPark) continue;
     if (d.path.len < 60) continue;
     let s = 12 + rng() * 10;
     let perRoad = 0;
@@ -799,7 +801,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         if (p[1] > maxY) maxY = p[1];
       }
       const areaM2 = (maxX - minX) * (maxY - minY);
-      const want = Math.min(14, Math.max(2, Math.floor(areaM2 / 60)));
+      // sparse: lots stay mostly empty, never wall-to-wall cars
+      const want = Math.min(8, Math.max(1, Math.floor(areaM2 / 120)));
       let placed = 0, tries = 0;
       while (placed < want && tries < want * 12) {
         tries++;
@@ -821,31 +824,10 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         placed++;
       }
     }
-    // Perpendicular parking strip in front of the retail pavilion on Strada
-    // Pajurei (scene x ~365-414, south of the carriageway; the complex's
-    // north facade sits at y ~261): 2.5 m bays, ~4.8 m deep, noses pointing
-    // at the building (yaw 0 = +Z world = scene south), a few random gaps.
-    // Each bay centre + 4 inset corners is tested against ALL carriageways
-    // (owner -1), so lot cars never land on a road and the on-carriageway
-    // audit stays at zero.
-    {
-      const BAY_W = 2.5, BAY_D = 4.8, FRONT = 0.8;
-      const FRONT_Y = 261.2;                     // pavilion north facade
-      const bayY = FRONT_Y + FRONT + BAY_D / 2;  // bay centre ~264.4
-      const hw = BAY_W / 2 - 0.35, hd = BAY_D / 2 - 0.35;
-      for (let x = 365.0; x <= 414.0; x += BAY_W) {
-        if (rng() < 0.15) continue;              // occasional empty bay
-        let ok = !insideExtendedCarriageway(x, bayY, -1);
-        if (ok) {
-          ok = !insideExtendedCarriageway(x - hw, bayY - hd, -1) &&
-               !insideExtendedCarriageway(x + hw, bayY - hd, -1) &&
-               !insideExtendedCarriageway(x - hw, bayY + hd, -1) &&
-               !insideExtendedCarriageway(x + hw, bayY + hd, -1);
-        }
-        if (!ok) continue;
-        lotSpots.push({ x, y: bayY, yaw: (rng() - 0.5) * 0.1, areaIdx: -1 });
-      }
-    }
+    // The strip in front of the retail pavilion on Strada Pajurei is a
+    // driving road, not a parking lot: it is the hand-surveyed service
+    // road "local-pajurei-pavilion-access" (data/overrides.json
+    // extraRoads), so cars drive along it and nothing is parked there.
   }
 
   const nCars = cars.length;
@@ -4386,8 +4368,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       dist <= nr.w / 2 + PAVE_INNER + PAVE_W;
   }
 
-  // Parking areas (OSM + hand-surveyed extraAreas, e.g. the pavilion
-  // forecourt on Strada Pajurei): no trees inside a lot, and street-row
+  // Parking areas (OSM polygons): no trees inside a lot, and street-row
   // trees keep a margin clear of the lot edge so crowns don't hang over
   // the bays. `margin` is a distance to the ring (0 = inside only).
   const parkBB = [];
@@ -4411,6 +4392,34 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           if (px * px + py * py < margin * margin) return true;
         }
       }
+    }
+    return false;
+  }
+
+  // The hand-surveyed access road in front of the retail pavilion on
+  // Strada Pajurei is a driving road, not a parking lot: keep trees clear
+  // of its corridor (carriageway + margin) the same way parking lots are
+  // kept clear. `margin` is a distance beyond the kerb line.
+  const accessSegs = [];
+  {
+    const acc = (data.roads || []).find((r) => r && r.id === 'local-pajurei-pavilion-access');
+    if (acc && Array.isArray(acc.pts) && acc.pts.length >= 2) {
+      const hw = Math.max(acc.w || 4, 3) / 2;
+      for (let i = 1; i < acc.pts.length; i++) {
+        accessSegs.push({ ax: acc.pts[i - 1][0], ay: acc.pts[i - 1][1],
+          bx: acc.pts[i][0], by: acc.pts[i][1], hw });
+      }
+    }
+  }
+  function nearAccess(x, y, margin) {
+    for (const s of accessSegs) {
+      const dx = s.bx - s.ax, dy = s.by - s.ay;
+      const L2 = dx * dx + dy * dy;
+      let t = L2 > 1e-12 ? ((x - s.ax) * dx + (y - s.ay) * dy) / L2 : 0;
+      t = Math.max(0, Math.min(1, t));
+      const px = s.ax + dx * t - x, py = s.ay + dy * t - y;
+      const lim = s.hw + margin;
+      if (px * px + py * py < lim * lim) return true;
     }
     return false;
   }
@@ -4440,6 +4449,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         if (!clearOfBuildings(tx, ty, 1.2)) continue;
         if (inPavementStrip(tx, ty)) continue; // defensive: offset is already beyond the strip
         if (nearParking(tx, ty, 2.0)) continue; // no trees on / beside parking lots
+        if (nearAccess(tx, ty, 2.0)) continue; // no trees on / beside the pavilion access road
         if (nearPoint(crossPts, tx, ty, 7 * 7)) continue; // keep crossings clear
         if (nearPoint(stopPts, tx, ty, 9 * 9)) continue;  // keep stops clear
         const species = rng() < 0.12 ? 2 : (rng() < 0.45 ? 1 : 0);
@@ -4483,6 +4493,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       if (!clearOfBuildings(x, y, 1.2)) continue;
       if (inPavementStrip(x, y)) continue; // never plant in the sidewalk
       if (nearParking(x, y, 0)) continue; // never plant on a parking lot
+      if (nearAccess(x, y, 0)) continue; // never plant on the pavilion access road
       const species = a.cat === 'wood'
         ? (rng() < 0.5 ? 2 : (rng() < 0.5 ? 1 : 0))
         : (rng() < 0.15 ? 2 : (rng() < 0.5 ? 1 : 0));
@@ -4509,6 +4520,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       if (!clearOfBuildings(x, y, 1.2)) continue;
       if (inPavementStrip(x, y)) continue; // never plant in the sidewalk
       if (nearParking(x, y, 1.0)) continue; // never plant on / beside a parking lot
+      if (nearAccess(x, y, 1.0)) continue; // never plant on / beside the pavilion access road
       // stand on the surface actually under the point: pavement strip of a
       // paved road, the containing area's ribbon, or the ground plane
       const ty = surfaceYAt(x, y);
@@ -4536,6 +4548,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       if (insideExtendedCarriageway(x, y, -1)) return false;
       if (inPavementStrip(x, y)) return false; // never plant in the sidewalk
       if (nearParking(x, y, 1.0)) return false; // never plant on / beside a parking lot
+      if (nearAccess(x, y, 1.0)) return false; // never plant on / beside the pavilion access road
       if (!clearOfBuildings(x, y, 4)) return false;
       for (const e of entPts) {
         const dx = e[0] - x, dy = e[1] - y;
@@ -4619,6 +4632,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
             insideExtendedCarriageway(
               cx + dy * sgn * off, cy - dx * sgn * off, tr.roadIdx, dx, dy) ||
             nearParking(cx + dy * sgn * off, cy - dx * sgn * off, 0.5) ||
+            nearAccess(cx + dy * sgn * off, cy - dx * sgn * off, 0.5) ||
             !clearOfBuildings(
               cx + dy * sgn * off, cy - dx * sgn * off, 0.4) ||
             !want(cx + dy * sgn * off, cy - dx * sgn * off,
