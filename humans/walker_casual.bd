@@ -1,0 +1,11 @@
+// walker_casual: average adult, relaxed natural in-place walk.
+// Base biped_rig proportions (pelvis z=0.88, head top z=1.68, legs 0.11 m lateral)
+// scaled 1.00x. Gait via Overgrowth stride-wheel: analytic 2-bone IK legs,
+// duty factor 0.5, zero foot slide. Duration = stride/speed = 0.85/1.30 = 0.654 s.
+rig = biped_rig("walker_casual", res=36, stiffness=0.55, cor=true, mode="cor")
+  | scale_rig(1.00)
+
+clip = rig
+  | animate(name="walk_casual", duration=0.65, fps=30, loop=true)
+  | walk_cycle(stride=0.85, speed=1.30, step_height=0.11, lean=0.08, bounce=0.035, secondary_halflife=0.09)
+  | lint(swept_collision=true, foot_slide=true, skin_collapse=true)

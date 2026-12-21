@@ -1,0 +1,13 @@
+// walker_brisk: tall, lean, fast in-place walk.
+// Tallest (1.12x uniform scale), longest stride, highest speed, forward lean.
+// Duration = stride/speed = 1.18/1.95 = 0.605 s (fastest cadence).
+// Note: BoneDry 0.2.0 walk_cycle() fixes arm_swing_rad=0.42 for all walkers
+// (only run_cycle uses 0.78), so counter-swing is carried by lean + stride
+// frequency here, not by an arm-swing parameter.
+rig = biped_rig("walker_brisk", res=36, stiffness=0.45, cor=true, mode="cor")
+  | scale_rig(1.12)
+
+clip = rig
+  | animate(name="walk_brisk", duration=0.61, fps=30, loop=true)
+  | walk_cycle(stride=1.18, speed=1.95, step_height=0.13, lean=0.16, bounce=0.045, secondary_halflife=0.07)
+  | lint(swept_collision=true, foot_slide=true, skin_collapse=true)

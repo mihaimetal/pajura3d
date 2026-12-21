@@ -1,0 +1,12 @@
+// walker_heavy: broad/heavier build, slow short-stride walk.
+// scale_rig is uniform only in BoneDry 0.2.0, so "broad" is expressed by a
+// stiffer, heavier skin (stiffness=0.90) + near-average height (1.02x) and by
+// gait: short stride, slow cadence, deep bounce on contact, low lean.
+// Duration = stride/speed = 0.62/0.78 = 0.795 s (slowest of the three).
+rig = biped_rig("walker_heavy", res=36, stiffness=0.90, cor=true, mode="cor")
+  | scale_rig(1.02)
+
+clip = rig
+  | animate(name="walk_heavy", duration=0.80, fps=30, loop=true)
+  | walk_cycle(stride=0.62, speed=0.78, step_height=0.07, lean=0.06, bounce=0.06, secondary_halflife=0.12)
+  | lint(swept_collision=true, foot_slide=true, skin_collapse=true)
