@@ -1,13 +1,14 @@
 // web/walk.js — third-person pedestrian ("walk") mode.
 //
-// One avatar (models.js person, vertex-shader walk cycle) driven with WASD/
-// arrows (+Shift run) or an on-screen joystick; the camera follows behind the
-// shoulder (drag orbits, wheel zooms). Ground height is sampled analytically
-// from scene.json — no raycasts; building footprints are solid (circle push).
+// One avatar (BoneDry-generated humans/walker_casual.glb, in-place walk
+// loop) driven with WASD/arrows (+Shift run) or an on-screen joystick; the
+// camera follows behind the shoulder (drag orbits, wheel zooms). Ground
+// height is sampled analytically from scene.json — no raycasts; building
+// footprints are solid (circle push).
 // Data is (x, y) with y = north; world is X = data x, Z = -data y, Y up.
 // The person faces +Z; rotation.y = atan2(dx, dz) faces direction (dx, dz).
 
-import { createModels } from './models.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
 // ------------------------------------------------------------------ constants
 
@@ -278,40 +279,47 @@ export function createWalkMode(opts) {
     return { x, z };
   }
 
-  // ---------------------------------------------------- avatar (person model)
-  const models = createModels(THREE);
-  const pers = models.person();
-  // stride matched to the walk speed (1.4 m/s): freq = 4.19 * speed
-  pers.fill(1, (i, rec) => { rec.phase = 0.7; rec.freq = 4.19 * 1.4; rec.move = 1; rec.scale = 1; });
-
+  // ---------------------------------------------------- avatar (BoneDry GLB)
+  // web/humans/walker_casual.glb is a copy of humans/walker_casual.glb (the
+  // BoneDry source lives in humans/); the docroot is web/, so the runtime
+  // copy must live here. The clip is an in-place walk loop baked at
+  // 1.30 m/s (duration = stride/speed = 0.85/1.30 = 0.654 s); the root
+  // position/rotation are driven by the walk simulation below, and the
+  // clip's playback rate follows the current animFreq. The GLB faces +X,
+  // the avatar faces +Z, so the model gets a fixed -PI/2 yaw offset.
   const root = new THREE.Group();
   root.name = 'walk-avatar';
   root.visible = false;
   scene.add(root);
 
-  const identity = new THREE.Matrix4();
-  const col = new THREE.Color();
-  const animGeoms = [];
-  // one InstancedMesh per part; position/rotation live on root, not per instance
-  function addPart(part, color) {
-    const m = new THREE.InstancedMesh(part.geometry, part.material, 1);
-    m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    m.setMatrixAt(0, identity);
-    m.setColorAt(0, col.set(color));
-    if (m.instanceColor) m.instanceColor.needsUpdate = true;
-    m.frustumCulled = false;
-    m.castShadow = true;
-    // Same walk-cycle depth material as traffic people: the default depth
-    // material would cast a static, unscaled shadow.
-    m.customDepthMaterial = pers.depthMaterial;
-    root.add(m);
-    animGeoms.push(part.geometry);
+  let avatarMixer = null;
+  let avatarDisposed = false;
+  new GLTFLoader().load('humans/walker_casual.glb', (gltf) => {
+    if (avatarDisposed) return;
+    const model = new THREE.Group();
+    model.rotation.y = -Math.PI / 2;
+    gltf.scene.traverse((o) => { if (o.isMesh) o.castShadow = true; });
+    model.add(gltf.scene);
+    root.add(model);
+    if (gltf.animations && gltf.animations.length) {
+      avatarMixer = new THREE.AnimationMixer(model);
+      const action = avatarMixer.clipAction(gltf.animations[0]);
+      action.setLoop(THREE.LoopRepeat);
+      action.play();
+    }
+  }, undefined, (err) => {
+    console.warn('[walk] failed to load humans/walker_casual.glb', err);
+  });
+
+  // advance the walk clip; frozen while idle (animMove 0), rate scaled from
+  // the same animFreq the shader avatar used (4.19 * speed), relative to the
+  // clip's baked 1.30 m/s. No-op until the GLB has loaded.
+  function syncAvatarAnim(dt) {
+    if (!avatarMixer) return;
+    avatarMixer.timeScale = animMove ? Math.min(2.4, Math.max(0.5,
+      (animFreq / 4.19) / 1.30)) : 0;
+    avatarMixer.update(dt);
   }
-  addPart(pers.torso, models.colors.shirts[3] || '#4a6fa5');
-  addPart(pers.arms, models.colors.shirts[3] || '#4a6fa5');
-  addPart(pers.legs, models.colors.trousers[0] || '#2a2d38');
-  addPart(pers.head, models.colors.skins[1] || '#f2c9a8');
-  addPart(pers.hair, models.colors.hairs[2] || '#3d2c20');
 
   // ---------------------------------------------------- spawn
   // pavement south of Strada Pajurei where trolleybus route 86 turns around
@@ -1071,15 +1079,10 @@ export function createWalkMode(opts) {
         root.visible = true;
         root.position.set(x, y, z);
         root.rotation.y = yaw;
-        // write the walk-cycle attributes here too — leaving the last
-        // boarding value (aMove=1) in place made him stride in place
-        // for the whole ride; animMove is 0 when idle, 1 when moving
-        for (const g of animGeoms) {
-          const aM = g.getAttribute('aMove');
-          aM.setX(0, animMove); aM.needsUpdate = true;
-          const aF = g.getAttribute('aFreq');
-          aF.setX(0, animFreq); aF.needsUpdate = true;
-        }
+        // walk clip is driven by syncAvatarAnim(dt) below, from animMove /
+        // animFreq — leaving the last boarding value in place made him
+        // stride in place for the whole ride; animMove is 0 when idle,
+        // 1 when moving
       }
     } else if (phase !== 'ride') {
       // ground: smooth towards the sampled surface Y (avatar visible while
@@ -1089,15 +1092,8 @@ export function createWalkMode(opts) {
       // transform (the geometry origin is at the feet)
       root.position.set(x, y, z);
       root.rotation.y = yaw;
-      // walk animation: per-instance shader attributes (instance 0)
-      for (const g of animGeoms) {
-        const aM = g.getAttribute('aMove');
-        aM.setX(0, animMove); aM.needsUpdate = true;
-        const aF = g.getAttribute('aFreq');
-        aF.setX(0, animFreq); aF.needsUpdate = true;
-      }
     }
-    models.update(elapsed); // drives the shared uTime uniform
+    syncAvatarAnim(dt);
     // camera follow (skipped when no camera was passed, e.g. headless tests)
     const k = snapNext ? 1 : 1 - Math.exp(-9 * dt);
     snapNext = false;
@@ -1301,8 +1297,8 @@ export function createWalkMode(opts) {
       if (promptBtn.parentNode) promptBtn.parentNode.removeChild(promptBtn);
     }
     if (ridePanel && ridePanel.parentNode) ridePanel.parentNode.removeChild(ridePanel);
+    avatarDisposed = true;
     scene.remove(root);
-    models.dispose();
   }
 
   return {
