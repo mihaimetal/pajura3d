@@ -158,7 +158,7 @@ const BEAM_W_BUS = 7.0;
 export function createTraffic(THREE, scene, data, opts = {}) {
   const rng = mulberry32((opts.seed != null ? opts.seed : 20261218) >>> 0);
   const carTarget = opts.carCount != null ? opts.carCount : 340;
-  const personTarget = opts.personCount != null ? opts.personCount : 340;
+  const personTarget = opts.personCount != null ? opts.personCount : 600;
 
   // Pajura outline (scene.json `boundary`: [[x,y],...]) — moving cars and
   // walking people spawn/despawn OUTSIDE it.
@@ -2452,6 +2452,12 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         seeded: false };
     }
     peopleAvatarsReady = true;
+    // Place everyone immediately from the pose recorded by the initial
+    // updatePeople(0): GLB loads finish asynchronously, after the first
+    // ticks, so without this the crowd stays at the origin until the next
+    // tick — and in environments where the animation loop only fires once
+    // (headless captures) people never appear at all.
+    renderPeople(0);
   });
 
   // Apply the pose recorded by updatePeople to every loaded avatar.
