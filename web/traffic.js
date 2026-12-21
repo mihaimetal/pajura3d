@@ -1557,6 +1557,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       }
       if (vStep <= 0.6) break;
     }
+    // crawling for a pedestrian in the turn corridor is a collision brake
+    if (vStep < t.v - 0.2) flagHornBrake(c, vStep, t.v, t.v);
     t.s += vStep * dt;
     if (t.s >= t.path.len) {
       // done: join the new road (or the same road, opposite direction)
@@ -1600,6 +1602,24 @@ export function createTraffic(THREE, scene, data, opts = {}) {
     c.yawGapT = 0;
     roadCars[c.di].push(c);
     return portal;
+  }
+
+  // Emergency horn: the follow / obstacle stopping profiles below are the
+  // only caps that mean "about to collide" (leader, crossing vehicle, bus
+  // or pedestrian) — curvature, endpoint and stop-hold caps are routine.
+  // When such a cap forces the target speed below the current speed, latch
+  // veh.hornUntil for a short window so audioSources() (polled at ~8 Hz)
+  // cannot miss a single braking step. audio.js owns the actual honk and
+  // its per-vehicle cooldown.
+  // Only a material drop counts: a gentle follow cap a few cm/s below the
+  // current speed is routine queueing, not "about to collide". Require the
+  // obstacle cap to cut at least 0.5 m/s off the current speed and to
+  // below 75% of it.
+  function flagHornBrake(veh, cappedV, freeV, curV) {
+    if (curV > 2 && cappedV < freeV - 0.15 &&
+        cappedV < curV - 0.5 && cappedV < 0.75 * curV) {
+      veh.hornUntil = simTime + 0.6;
+    }
   }
 
   // ------------------------------------------------ collision give-way -----
@@ -1837,8 +1857,11 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         // buses and pedestrians ahead in the car's lane
         if (c._x != null) {
           const hx = d.path.segDX[li] * c.dir, hy = d.path.segDY[li] * c.dir;
+          const vFree = vT;
           vT = carFollowLimit(c, vT);
           vT = carObstacleLimit(c, hx, hy, vT, i);
+          // follow / obstacle caps only: curvature & endpoint caps above are routine
+          flagHornBrake(c, vT, vFree, c.v);
         }
         const dv = vT - c.v;
         const acc = dv < 0 ? 5.5 : 1.8; // m/s^2 brake / accel
@@ -3977,7 +4000,9 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         const slow = distEnd < 12 ? 0.4 + 0.6 * Math.max(distEnd, 0) / 12 : 1;
         let vT = b.speed * Math.min(slow, d.lim[li] || 1);
         if (b.lastPose && (b.lastPose.x || b.lastPose.y)) {
+          const vFree = vT;
           vT = busObstacleLimit(b, d.path.segDX[li], d.path.segDY[li], vT, i);
+          flagHornBrake(b, vT, vFree, b.v);
         }
         const dv = vT - b.v;
         const acc = dv < 0 ? 4.5 : 1.4;
@@ -4004,9 +4029,11 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         const liS = segAt(r.path, b.s, b.seg);
         let vS = b.v;
         if (b.lastPose && (b.lastPose.x || b.lastPose.y)) {
+          const vFree = vS;
           vS = Math.min(b.v, busFollowLimit(b, b.v));
           vS = busObstacleLimit(b, r.path.segDX[liS] * b.dir,
             r.path.segDY[liS] * b.dir, vS, i);
+          flagHornBrake(b, vS, vFree, b.v);
         }
         b.v = vS;
         st.traveled += b.v * dt;
@@ -4063,6 +4090,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           vT = busObstacleLimit(b, r.path.segDX[li] * b.dir,
             r.path.segDY[li] * b.dir, vT, i);
           if (vT < before2 - 1e-9) b._lim = 'obstacle';
+          // follow / obstacle caps only: hold profile above is routine
+          flagHornBrake(b, vT, before, b.v);
         }
         const dv = vT - b.v;
         const acc = dv < 0 ? 4.5 : 1.4; // m/s^2 brake / accel
@@ -5500,7 +5529,9 @@ export function createTraffic(THREE, scene, data, opts = {}) {
       return out;
     },
     // Live world positions + speeds for the procedural audio synth
-    // (audio.js). World: x = scene x, z = -scene y, y = height. Only
+    // (audio.js). `horn` is true while the vehicle is braking for a
+    // pedestrian / other vehicle (latched 0.6 s by flagHornBrake).
+    // World: x = scene x, z = -scene y, y = height. Only
     // moving cars / transit + visible people; parked cars and riders
     // hidden aboard buses are silent. `i` is the stable vehicle index
     // used as a voice-pool key.
@@ -5515,6 +5546,7 @@ export function createTraffic(THREE, scene, data, opts = {}) {
             : b.route.mode === 'bus' ? 'bus' : 'trolleybus',
           i, x: b.lastPose.x, y: 1.2, z: -b.lastPose.y,
           v: b.swing ? BUS_TURN_V : (b.v || 0),
+          horn: simTime < (b.hornUntil || 0),
         });
       }
       for (let i = 0; i < nCars; i++) {
@@ -5522,7 +5554,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
         if (!c || c.parked) continue;
         if (c.turn) {
           posAt(c.turn.path, c.turn.s, c.turn.seg, _P);
-          vehicles.push({ kind: 'car', i, x: _P.x, y: 0.6, z: -_P.y, v: c.turn.v || 0 });
+          vehicles.push({ kind: 'car', i, x: _P.x, y: 0.6, z: -_P.y,
+            v: c.turn.v || 0, horn: simTime < (c.hornUntil || 0) });
         } else {
           const d = driv[c.di];
           const seg = posAt(d.path, c.s, c.seg, _P);
@@ -5532,7 +5565,8 @@ export function createTraffic(THREE, scene, data, opts = {}) {
           const il = 1 / (Math.hypot(dx, dy) || 1);
           dx *= il; dy *= il;
           const rx = dy * c.lane * c.dir, ry = -dx * c.lane * c.dir;
-          vehicles.push({ kind: 'car', i, x: _P.x + rx, y: 0.6, z: -(_P.y + ry), v: c.v || 0 });
+          vehicles.push({ kind: 'car', i, x: _P.x + rx, y: 0.6, z: -(_P.y + ry),
+            v: c.v || 0, horn: simTime < (c.hornUntil || 0) });
         }
       }
       for (let i = 0; i < nPeople; i++) {

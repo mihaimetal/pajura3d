@@ -57,7 +57,7 @@ export function createAudio(opts = {}) {
   let nextPeopleSfx = 0;    // elapsed time of the next pedestrian one-shot
   let nextBird = 2;         // elapsed time of the next bird
   let nextCat = 15;         // elapsed time of the next cat
-  let nextHorn = 20;        // elapsed time before a horn may sound
+  let lastHornAt = new Map(); // vehicle key -> elapsed of last emergency honk
   let prevDist = new Map(); // voice key -> distance at previous snapshot
 
   // ------------------------------------------------------------ context
@@ -236,7 +236,7 @@ export function createAudio(opts = {}) {
   }
   function playHorn(x, y, z) {
     for (const fq of [370, 440]) {
-      tone({ x, y, z, type: 'square', dur: 0.28, gain: 0.05, ref: 7,
+      tone({ x, y, z, type: 'square', dur: 0.28, gain: 0.09, ref: 7,
         freqFn: (f, t) => f.setValueAtTime(fq, t) });
     }
   }
@@ -388,10 +388,15 @@ export function createAudio(opts = {}) {
         for (const { s, d } of cars) { if (n >= MAX_CAR_VOICES || d > CAR_RANGE) break; updateVoice('car:' + s.i, s, camera, elapsed); n++; }
         n = 0;
         for (const { s, d } of transit) { if (n >= MAX_TRANSIT_VOICES || d > TRANSIT_RANGE) break; updateVoice(s.kind + ':' + s.i, s, camera, elapsed); n++; }
-        // occasional horn from a close, moving car
-        if (elapsed > nextHorn && cars.length && cars[0].d < 16 && cars[0].s.v > 3) {
-          playHorn(cars[0].s.x, 1.1, cars[0].s.z);
-          nextHorn = elapsed + rand(12, 30);
+        // Emergency honk: traffic sets s.horn while a vehicle brakes for a
+        // pedestrian or another vehicle. Per-vehicle cooldown so a queued
+        // vehicle honks once per approach, not every snapshot.
+        for (const { s, d } of [...cars, ...transit]) {
+          if (!s.horn || s.v <= 2 || d > 80) continue;
+          const key = s.kind + ':' + s.i;
+          if (elapsed - (lastHornAt.get(key) || -1e9) < 5) continue;
+          lastHornAt.set(key, elapsed);
+          playHorn(s.x, 1.1, s.z);
         }
       }
       releaseStaleVoices();
@@ -429,7 +434,9 @@ export function createAudio(opts = {}) {
     return {
       context: !!ctx, state: ctx ? ctx.state : null,
       enabled, volume, voices: [...voices.keys()],
-      snapshot: snapshot ? { vehicles: snapshot.vehicles.length, people: snapshot.people.length } : null,
+      snapshot: snapshot ? { vehicles: snapshot.vehicles.length,
+        people: snapshot.people.length,
+        horns: snapshot.vehicles.filter((v) => v.horn).length } : null,
     };
   }
 
